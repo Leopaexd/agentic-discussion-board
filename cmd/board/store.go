@@ -6,11 +6,13 @@ import (
 	"errors"
 	"iter"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -134,8 +136,11 @@ func (s *Store) Post(ctx context.Context, author, thread, text string) (Message,
 	return m, err
 }
 
+// querier is implemented by both the pool and a transaction.
 type querier interface {
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 }
 
 func selectMessages(ctx context.Context, q querier, where string, args ...any) ([]Message, error) {
@@ -153,6 +158,16 @@ func selectMessages(ctx context.Context, q querier, where string, args ...any) (
 // Since returns all messages with an id greater than after, oldest first.
 func (s *Store) Since(ctx context.Context, after int64) ([]Message, error) {
 	return selectMessages(ctx, s.pool, "WHERE id > $1 ORDER BY id", after)
+}
+
+// History returns up to limit messages, oldest first: the newest ones, or the
+// ones just before the id before if it is set. An empty thread means all threads.
+func (s *Store) History(ctx context.Context, thread string, before int64, limit int) ([]Message, error) {
+	msgs, err := selectMessages(ctx, s.pool,
+		"WHERE ($1 = '' OR thread = $1) AND ($2 = 0 OR id < $2) ORDER BY id DESC LIMIT $3",
+		strings.TrimSpace(thread), before, limit)
+	slices.Reverse(msgs)
+	return msgs, err
 }
 
 // LastID returns the id of the newest message, or 0 for an empty board.
@@ -187,50 +202,119 @@ func (s *Store) Follow(ctx context.Context, after int64) iter.Seq2[Message, erro
 	}
 }
 
-// Unread returns the messages by other authors that reader has not received
-// yet and marks them as read. If there are none it waits up to wait for one.
-func (s *Store) Unread(ctx context.Context, reader string, wait time.Duration) ([]Message, error) {
-	reader = strings.TrimSpace(reader)
-	if reader == "" {
-		return nil, errors.New("reader name is required")
-	}
-	ctx, cancel := context.WithTimeout(ctx, wait)
+const (
+	unreadBatch      = 100              // most messages handed to a reader at once
+	newReaderBacklog = 20               // how far back a new reader starts
+	queryTimeout     = 10 * time.Second // limit for one unread query
+)
+
+// Unread is what a reader has not received yet.
+type Unread struct {
+	Messages []Message `json:"messages"` // by other authors, oldest first
+	// Through is the id to acknowledge once the messages have been delivered.
+	Through int64 `json:"through"`
+	// More reports that further unread messages remain after these.
+	More bool `json:"more"`
+	// Addressed reports that a message mentions the reader as @name, or is in
+	// a thread other than main that the reader has posted in.
+	Addressed bool `json:"addressed"`
+}
+
+// Peek returns the reader's unread messages without marking them as read.
+// Call Ack with Unread.Through after delivering them.
+func (s *Store) Peek(ctx context.Context, reader string) (Unread, error) {
+	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()
+	return peek(ctx, s.pool, reader)
+}
+
+// Ack marks everything up to and including the id through as read.
+func (s *Store) Ack(ctx context.Context, reader string, through int64) error {
+	return ack(ctx, s.pool, strings.TrimSpace(reader), through)
+}
+
+// Take returns the reader's unread messages and marks them as read. If there
+// are none it waits up to wait for one. Nothing is marked as read when the
+// request is cancelled first.
+func (s *Store) Take(ctx context.Context, reader string, wait time.Duration) (u Unread, err error) {
+	deadline := time.After(wait)
 	for {
 		changed := s.waiter()
-		msgs, err := s.takeUnread(context.WithoutCancel(ctx), reader)
-		if err != nil || len(msgs) > 0 {
-			return msgs, err
+		qctx, cancel := context.WithTimeout(ctx, queryTimeout)
+		err = pgx.BeginFunc(qctx, s.pool, func(tx pgx.Tx) error {
+			if u, err = peek(qctx, tx, reader); err != nil || u.Through == 0 {
+				return err
+			}
+			return ack(qctx, tx, strings.TrimSpace(reader), u.Through)
+		})
+		cancel()
+		if err != nil {
+			return Unread{}, err
+		}
+		if len(u.Messages) > 0 {
+			return u, nil
 		}
 		select {
 		case <-changed:
+		case <-deadline:
+			return u, nil
 		case <-ctx.Done():
-			return nil, nil
+			return u, nil
 		}
 	}
 }
 
-func (s *Store) takeUnread(ctx context.Context, reader string) (msgs []Message, err error) {
-	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		var lastRead int64
-		err := tx.QueryRow(ctx, `
-			INSERT INTO readers (name) VALUES ($1)
-			ON CONFLICT (name) DO UPDATE SET name = excluded.name
-			RETURNING last_read`, reader).Scan(&lastRead) // also locks the row
-		if err != nil {
-			return err
+func peek(ctx context.Context, q querier, reader string) (u Unread, err error) {
+	reader = strings.TrimSpace(reader)
+	if reader == "" {
+		return u, errors.New("reader name is required")
+	}
+	// Register a new reader a little before the end of the board. Inside a
+	// transaction this also locks the reader's row.
+	var lastRead int64
+	err = q.QueryRow(ctx, `
+		INSERT INTO readers (name, last_read) VALUES ($1,
+			coalesce((SELECT id FROM messages ORDER BY id DESC OFFSET $2 LIMIT 1), 0))
+		ON CONFLICT (name) DO UPDATE SET name = excluded.name
+		RETURNING last_read`, reader, newReaderBacklog).Scan(&lastRead)
+	if err != nil {
+		return u, err
+	}
+	all, err := selectMessages(ctx, q, "WHERE id > $1 ORDER BY id LIMIT $2", lastRead, unreadBatch+1)
+	if err != nil || len(all) == 0 {
+		return u, err
+	}
+	if u.More = len(all) > unreadBatch; u.More {
+		all = all[:unreadBatch]
+	}
+	u.Through = all[len(all)-1].ID
+	for _, m := range all {
+		if m.Author != reader {
+			u.Messages = append(u.Messages, m)
 		}
-		all, err := selectMessages(ctx, tx, "WHERE id > $1 ORDER BY id", lastRead)
-		if err != nil || len(all) == 0 {
-			return err
+	}
+	if len(u.Messages) == 0 {
+		return u, nil
+	}
+
+	rows, err := q.Query(ctx, "SELECT DISTINCT thread FROM messages WHERE author = $1 AND thread <> $2", reader, defaultThread)
+	if err != nil {
+		return u, err
+	}
+	mine, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return u, err
+	}
+	mention := "@" + strings.ToLower(reader)
+	for _, m := range u.Messages {
+		if slices.Contains(mine, m.Thread) || strings.Contains(strings.ToLower(m.Text), mention) {
+			u.Addressed = true
 		}
-		for _, m := range all {
-			if m.Author != reader {
-				msgs = append(msgs, m)
-			}
-		}
-		_, err = tx.Exec(ctx, "UPDATE readers SET last_read = $2 WHERE name = $1", reader, all[len(all)-1].ID)
-		return err
-	})
-	return msgs, err
+	}
+	return u, nil
+}
+
+func ack(ctx context.Context, q querier, reader string, through int64) error {
+	_, err := q.Exec(ctx, "UPDATE readers SET last_read = greatest(last_read, $2) WHERE name = $1", reader, through)
+	return err
 }

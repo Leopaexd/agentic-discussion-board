@@ -1,7 +1,6 @@
 package main
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"iter"
@@ -42,7 +41,7 @@ func agentCard(publicURL string) *a2a.AgentCard {
 				{URI: collaborativeTaskURI, Description: "The board is the hub of the session: participants connect as clients and every message reaches all others with sender attribution. SendStreamingMessage does not echo the sender's own messages."},
 			},
 		},
-		DefaultInputModes:  []string{"text/plain"},
+		DefaultInputModes:  []string{"text/plain", "text/markdown"},
 		DefaultOutputModes: []string{"text/plain"},
 		Skills: []a2a.AgentSkill{{
 			ID:          "discuss",
@@ -78,18 +77,23 @@ func statusUpdate(m Message) *a2a.TaskStatusUpdateEvent {
 	return ev
 }
 
-// task returns the board task with its newest historyLength messages (nil: all).
+// defaultHistoryLength is the history returned when a client does not ask
+// for a specific length.
+const defaultHistoryLength = 100
+
+// task returns the board task with its newest historyLength messages.
 func (h a2aHandler) task(ctx context.Context, historyLength *int) (*a2a.Task, error) {
 	t := &a2a.Task{ID: boardTask.TaskID, ContextID: boardTask.ContextID, Status: a2a.TaskStatus{State: a2a.TaskStateWorking}}
-	if historyLength != nil && *historyLength <= 0 {
+	n := defaultHistoryLength
+	if historyLength != nil {
+		n = *historyLength
+	}
+	if n <= 0 {
 		return t, nil
 	}
-	msgs, err := h.store.Since(ctx, 0)
+	msgs, err := h.store.History(ctx, "", 0, n)
 	if err != nil {
 		return nil, err
-	}
-	if historyLength != nil && len(msgs) > *historyLength {
-		msgs = msgs[len(msgs)-*historyLength:]
 	}
 	for _, m := range msgs {
 		t.History = append(t.History, toA2A(m))
@@ -108,8 +112,14 @@ func (h a2aHandler) post(ctx context.Context, req *a2a.SendMessageRequest) (Mess
 	if msg.ContextID != "" && msg.ContextID != boardTask.ContextID {
 		return Message{}, fmt.Errorf("%w: the only context is %q", a2a.ErrInvalidParams, boardTask.ContextID)
 	}
-	ext, _ := msg.Metadata[sharedTaskURI].(map[string]any)
-	sender, _ := ext[messageSenderKey].(string)
+	sender := anonymous
+	if ext, ok := msg.Metadata[sharedTaskURI]; ok {
+		fields, _ := ext.(map[string]any)
+		sender, _ = fields[messageSenderKey].(string)
+		if strings.TrimSpace(sender) == "" {
+			return Message{}, fmt.Errorf("%w: metadata[%q][%q] must be a name", a2a.ErrInvalidParams, sharedTaskURI, messageSenderKey)
+		}
+	}
 	var texts []string
 	for _, p := range msg.Parts {
 		if t := p.Text(); t != "" {
@@ -120,7 +130,7 @@ func (h a2aHandler) post(ctx context.Context, req *a2a.SendMessageRequest) (Mess
 		return Message{}, fmt.Errorf("%w: a text part is required", a2a.ErrInvalidParams)
 	}
 	thread, _ := msg.Metadata["thread"].(string)
-	return h.store.Post(ctx, cmp.Or(strings.TrimSpace(sender), anonymous), thread, strings.Join(texts, "\n"))
+	return h.store.Post(ctx, sender, thread, strings.Join(texts, "\n"))
 }
 
 func (h a2aHandler) SendMessage(ctx context.Context, req *a2a.SendMessageRequest) (a2a.SendMessageResult, error) {
@@ -166,7 +176,11 @@ func (h a2aHandler) SendStreamingMessage(ctx context.Context, req *a2a.SendMessa
 	if err != nil {
 		return fail(err)
 	}
-	return h.stream(ctx, m.ID, m.Author)
+	skip := m.Author
+	if skip == anonymous {
+		skip = "" // anonymous senders cannot be told apart, so they hear each other
+	}
+	return h.stream(ctx, m.ID, skip)
 }
 
 func (h a2aHandler) SubscribeToTask(ctx context.Context, req *a2a.SubscribeToTaskRequest) iter.Seq2[a2a.Event, error] {

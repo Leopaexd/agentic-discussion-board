@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
@@ -10,8 +12,57 @@ import (
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aclient"
+	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+// TestA2AErrors checks the answers to A2A requests the board cannot serve.
+// It needs no database.
+func TestA2AErrors(t *testing.T) {
+	srv := httptest.NewServer(nil)
+	defer srv.Close()
+	var err error
+	if srv.Config.Handler, err = newHandler(nil, srv.URL); err != nil {
+		t.Fatal(err)
+	}
+	if resp, err := http.Get(srv.URL + a2asrv.WellKnownAgentCardPath); err != nil || resp.Header.Get("Cache-Control") == "" {
+		t.Errorf("agent card: %v, no Cache-Control", err)
+	}
+
+	const send = `"method":"SendMessage","params":{"message":{"messageId":"m","role":"ROLE_USER",`
+	for name, tc := range map[string]struct {
+		path, version, request string
+		code                   int
+	}{
+		"unknown task":       {"/a2a", "1.0", `"method":"GetTask","params":{"id":"nope"}`, -32001},
+		"trailing slash":     {"/a2a/", "1.0", `"method":"GetTask","params":{"id":"nope"}`, -32001},
+		"cancel unknown":     {"/a2a", "1.0", `"method":"CancelTask","params":{"id":"nope"}`, -32001},
+		"cancel the board":   {"/a2a", "1.0", `"method":"CancelTask","params":{"id":"board"}`, -32002},
+		"no version header":  {"/a2a", "", `"method":"GetTask","params":{"id":"nope"}`, -32009},
+		"foreign context":    {"/a2a", "1.0", send + `"contextId":"other","parts":[{"text":"hi"}]}}`, -32602},
+		"empty sender":       {"/a2a", "1.0", send + `"parts":[{"text":"hi"}],"metadata":{"` + sharedTaskURI + `":{"message-sender":7}}}}`, -32602},
+		"non-text part":      {"/a2a", "1.0", send + `"parts":[{"data":{"a":1}}]}}`, -32005},
+		"extended card":      {"/a2a", "1.0", `"method":"GetExtendedAgentCard","params":{}`, -32004},
+		"push notifications": {"/a2a", "1.0", `"method":"ListTaskPushNotificationConfigs","params":{"taskId":"board"}`, -32003},
+	} {
+		req, _ := http.NewRequest("POST", srv.URL+tc.path, strings.NewReader(`{"jsonrpc":"2.0","id":1,`+tc.request+`}`))
+		req.Header.Set("Content-Type", "application/json")
+		if tc.version != "" {
+			req.Header.Set("A2A-Version", tc.version)
+		}
+		var out struct {
+			Error struct{ Code int }
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err == nil {
+			err = json.NewDecoder(resp.Body).Decode(&out)
+			resp.Body.Close()
+		}
+		if err != nil || out.Error.Code != tc.code {
+			t.Errorf("%s: code %d (%v), want %d", name, out.Error.Code, err, tc.code)
+		}
+	}
+}
 
 // TestBoard runs one discussion between an MCP agent, an A2A agent and the
 // store against a real PostgreSQL database:
@@ -94,17 +145,57 @@ func TestBoard(t *testing.T) {
 		t.Fatal("A2A stream delivered nothing")
 	}
 
+	// A plain A2A client that names no sender posts as anonymous.
+	if _, err := card.SendMessage(ctx, &a2a.SendMessageRequest{
+		Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("*just passing by*")),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if last, _ := store.History(ctx, "", 0, 1); len(last) != 1 || last[0].Author != anonymous {
+		t.Errorf("anonymous post stored as %+v", last)
+	}
+	if _, err := store.pool.Exec(ctx, "DELETE FROM messages WHERE author = $1", anonymous); err != nil {
+		t.Fatal(err)
+	}
+
 	// The full history is durable and available as the task history.
 	task, err := card.GetTask(ctx, &a2a.GetTaskRequest{ID: boardTask.TaskID})
 	if err != nil || len(task.History) != 3 {
 		t.Fatalf("GetTask: %v, %d messages", err, len(task.History))
 	}
 
-	// A late joiner (as used by `board hook`) gets everything once.
-	if unread, _ := store.Unread(ctx, "carol", 0); len(unread) != 3 {
-		t.Errorf("carol has %d unread, want 3", len(unread))
+	// Earlier messages can be read again without affecting what is unread.
+	if got := callTool("read_history", map[string]any{"thread": "main"}); !strings.Contains(got, "#1 [main] alice") || strings.Contains(got, "#3") {
+		t.Errorf("read_history = %q", got)
 	}
-	if unread, _ := store.Unread(ctx, "carol", 0); len(unread) != 0 {
-		t.Errorf("carol has %d unread, want 0", len(unread))
+
+	// `board hook` looks first and marks as read only after delivery, so
+	// nothing is lost when delivery fails. Nothing addresses carol yet.
+	for range 2 {
+		if u, _ := store.Peek(ctx, "carol"); len(u.Messages) != 3 || u.Through != 3 || u.Addressed {
+			t.Errorf("carol peeks %+v", u)
+		}
+	}
+	if err := store.Ack(ctx, "carol", 3); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Post(ctx, "alice", "", "what do you think, @Carol?"); err != nil {
+		t.Fatal(err)
+	}
+	if u, _ := store.Peek(ctx, "carol"); len(u.Messages) != 1 || !u.Addressed {
+		t.Errorf("carol peeks %+v after a mention", u)
+	}
+
+	// Readers get a bounded batch, and a newcomer starts near the end.
+	for range unreadBatch + 5 {
+		if _, err := store.Post(ctx, "alice", "", "x"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if u, _ := store.Take(ctx, "carol", 0); len(u.Messages) != unreadBatch || !u.More {
+		t.Errorf("carol takes %d messages, more=%v", len(u.Messages), u.More)
+	}
+	if u, _ := store.Take(ctx, "dave", 0); len(u.Messages) != newReaderBacklog {
+		t.Errorf("newcomer takes %d messages, want %d", len(u.Messages), newReaderBacklog)
 	}
 }
