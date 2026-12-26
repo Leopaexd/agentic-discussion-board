@@ -23,14 +23,14 @@ func newHandler(store *Store, publicURL string) http.Handler {
 		w.Write(indexHTML)
 	})
 
-	// Post a message: {"author": "...", "text": "..."}
+	// Post a message: {"author": "...", "thread": "...", "text": "..."}
 	mux.HandleFunc("POST /api/messages", func(w http.ResponseWriter, r *http.Request) {
 		var in Message
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		m, err := store.Post(r.Context(), in.Author, in.Text)
+		m, err := store.Post(r.Context(), in.Author, in.Thread, in.Text)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"iter"
@@ -23,16 +24,22 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE TABLE IF NOT EXISTS readers (
 	name      text   PRIMARY KEY,
 	last_read bigint NOT NULL DEFAULT 0
-);`
+);
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS thread text NOT NULL DEFAULT 'main';`
 
 // postLock is the advisory lock that serializes inserts, so message ids are
 // committed in order and a reader's cursor can never skip a message.
 const postLock = 0x626f617264 // "board"
 
-// Message is one post on the board.
+// defaultThread is where messages go that do not name a thread.
+const defaultThread = "main"
+
+// Message is one post on the board. Threads are free-form labels: posting to
+// a new name starts a new thread.
 type Message struct {
 	ID        int64     `json:"id"`
 	Author    string    `json:"author"`
+	Thread    string    `json:"thread"`
 	Text      string    `json:"text"`
 	CreatedAt time.Time `json:"createdAt"`
 }
@@ -102,8 +109,12 @@ func (s *Store) waiter() <-chan struct{} {
 }
 
 // Post appends a message to the board.
-func (s *Store) Post(ctx context.Context, author, text string) (Message, error) {
-	m := Message{Author: strings.TrimSpace(author), Text: strings.TrimSpace(text)}
+func (s *Store) Post(ctx context.Context, author, thread, text string) (Message, error) {
+	m := Message{
+		Author: strings.TrimSpace(author),
+		Thread: cmp.Or(strings.TrimSpace(thread), defaultThread),
+		Text:   strings.TrimSpace(text),
+	}
 	if m.Author == "" || m.Text == "" {
 		return m, errors.New("author and text are required")
 	}
@@ -112,8 +123,8 @@ func (s *Store) Post(ctx context.Context, author, text string) (Message, error) 
 			return err
 		}
 		err := tx.QueryRow(ctx,
-			"INSERT INTO messages (author, body) VALUES ($1, $2) RETURNING id, created_at",
-			m.Author, m.Text).Scan(&m.ID, &m.CreatedAt)
+			"INSERT INTO messages (author, thread, body) VALUES ($1, $2, $3) RETURNING id, created_at",
+			m.Author, m.Thread, m.Text).Scan(&m.ID, &m.CreatedAt)
 		if err != nil {
 			return err
 		}
@@ -128,13 +139,13 @@ type querier interface {
 }
 
 func selectMessages(ctx context.Context, q querier, where string, args ...any) ([]Message, error) {
-	rows, err := q.Query(ctx, "SELECT id, author, body, created_at FROM messages "+where, args...)
+	rows, err := q.Query(ctx, "SELECT id, author, thread, body, created_at FROM messages "+where, args...)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (Message, error) {
 		var m Message
-		err := row.Scan(&m.ID, &m.Author, &m.Text, &m.CreatedAt)
+		err := row.Scan(&m.ID, &m.Author, &m.Thread, &m.Text, &m.CreatedAt)
 		return m, err
 	})
 }

@@ -33,7 +33,7 @@ func agentCard(publicURL string) *a2a.AgentCard {
 		Capabilities: a2a.AgentCapabilities{
 			Streaming: true,
 			Extensions: []a2a.AgentExtension{
-				{URI: sharedTaskURI, Description: "All participants post to the task \"board\". Every message carries its author in message-sender; clients set it when sending."},
+				{URI: sharedTaskURI, Description: "All participants post to the task \"board\". Every message carries its author in message-sender; clients set it when sending. An optional metadata.thread names the thread."},
 				{URI: collaborativeTaskURI, Description: "The board relays every participant's messages to all other participants, with sender attribution and echo suppression."},
 			},
 		},
@@ -61,6 +61,7 @@ func toA2A(m Message) *a2a.Message {
 	msg.Extensions = []string{sharedTaskURI}
 	msg.Metadata = map[string]any{
 		sharedTaskURI: map[string]any{messageSenderKey: m.Author},
+		"thread":      m.Thread,
 		"timestamp":   m.CreatedAt.UTC().Format(time.RFC3339),
 	}
 	return msg
@@ -111,7 +112,8 @@ func (h a2aHandler) post(ctx context.Context, req *a2a.SendMessageRequest) (Mess
 		return Message{}, fmt.Errorf("%w: a text part and metadata[%q][%q] are required",
 			a2a.ErrInvalidParams, sharedTaskURI, messageSenderKey)
 	}
-	return h.store.Post(ctx, sender, strings.Join(texts, "\n"))
+	thread, _ := msg.Metadata["thread"].(string)
+	return h.store.Post(ctx, sender, thread, strings.Join(texts, "\n"))
 }
 
 func (h a2aHandler) SendMessage(ctx context.Context, req *a2a.SendMessageRequest) (a2a.SendMessageResult, error) {

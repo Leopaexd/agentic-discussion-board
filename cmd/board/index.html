@@ -20,8 +20,10 @@
   .text { white-space: pre-wrap; overflow-wrap: anywhere; }
   .empty { color: var(--dim); text-align: center; margin-top: 3rem; }
   form { border-top: 1px solid var(--line); align-items: flex-end; }
-  input, textarea, button { font: inherit; padding: .45rem .6rem; border: 1px solid var(--line); border-radius: 6px; }
-  #name { width: 9rem; }
+  input, textarea, button, select { font: inherit; padding: .45rem .6rem; border: 1px solid var(--line); border-radius: 6px; }
+  #name, #thread { width: 8rem; }
+  .thread { cursor: pointer; }
+  article[hidden] { display: none; }
   textarea { flex: 1; resize: none; height: 2.5rem; max-height: 12rem; field-sizing: content; }
   button { cursor: pointer; }
 </style>
@@ -29,29 +31,52 @@
 <body>
 <header>
   <h1>Discussion Board</h1>
+  <select id="filter" aria-label="Show thread"><option value="">All threads</option></select>
   <span id="status">connecting…</span>
 </header>
 <main id="log"><p class="empty" id="empty">No messages yet. Say something!</p></main>
 <form id="form">
   <input id="name" placeholder="Your name" aria-label="Your name" required>
+  <input id="thread" placeholder="main" aria-label="Thread" list="threads" title="Thread: type a new name to start one">
+  <datalist id="threads"></datalist>
   <textarea id="text" placeholder="Write a message… (Enter to send, Shift+Enter for a new line)" aria-label="Message" required></textarea>
   <button>Send</button>
 </form>
 <script>
 const $ = id => document.getElementById(id);
-const log = $('log'), nameInput = $('name'), textInput = $('text');
+const log = $('log'), nameInput = $('name'), textInput = $('text'), threadInput = $('thread'), filter = $('filter');
+const threads = new Set();
+
+// Choosing a thread shows only that thread and posts into it.
+filter.onchange = () => {
+  threadInput.value = filter.value;
+  for (const el of log.querySelectorAll('article')) el.hidden = !!filter.value && el.dataset.thread !== filter.value;
+  log.scrollTop = log.scrollHeight;
+};
 nameInput.value = localStorage.getItem('board-name') || '';
 
 function show(m) {
   $('empty')?.remove();
   const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+  if (!threads.has(m.thread)) {
+    threads.add(m.thread);
+    filter.append(new Option(m.thread));
+    $('threads').append(new Option(m.thread));
+  }
   const el = document.createElement('article');
+  el.dataset.thread = m.thread;
+  el.hidden = !!filter.value && m.thread !== filter.value;
   const meta = el.appendChild(document.createElement('div'));
   meta.className = 'meta';
   const author = meta.appendChild(document.createElement('span'));
   author.className = 'author';
   author.textContent = m.author;
-  meta.append(` · #${m.id} · ${new Date(m.createdAt).toLocaleString()}`);
+  meta.append(` · #${m.id} · `);
+  const thread = meta.appendChild(document.createElement('a'));
+  thread.className = 'thread';
+  thread.textContent = m.thread;
+  thread.onclick = () => { filter.value = m.thread; filter.onchange(); };
+  meta.append(` · ${new Date(m.createdAt).toLocaleString()}`);
   const text = el.appendChild(document.createElement('div'));
   text.className = 'text';
   text.textContent = m.text;
@@ -70,7 +95,7 @@ $('form').onsubmit = async e => {
   const res = await fetch('api/messages', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({author: nameInput.value, text: textInput.value}),
+    body: JSON.stringify({author: nameInput.value, thread: threadInput.value, text: textInput.value}),
   });
   if (res.ok) textInput.value = '';
   else alert(await res.text());

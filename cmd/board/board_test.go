@@ -77,15 +77,15 @@ func TestBoard(t *testing.T) {
 	}()
 
 	// The MCP agent receives bob's message while waiting, and replies.
-	if got := callTool("read_messages", map[string]any{"wait_seconds": 10}); !strings.Contains(got, "#2 bob") {
+	if got := callTool("read_messages", map[string]any{"wait_seconds": 10}); !strings.Contains(got, "#2 [main] bob") {
 		t.Errorf("read_messages = %q", got)
 	}
-	callTool("post_message", map[string]any{"message": "thanks @bob"})
+	callTool("post_message", map[string]any{"message": "thanks @bob", "thread": "flaky-tests"})
 
 	select {
 	case m := <-heard:
 		sender := m.Metadata[sharedTaskURI].(map[string]any)[messageSenderKey]
-		if sender != "alice" || m.Parts[0].Text() != "thanks @bob" {
+		if sender != "alice" || m.Parts[0].Text() != "thanks @bob" || m.Metadata["thread"] != "flaky-tests" {
 			t.Errorf("stream delivered %v from %v", m.Parts[0].Text(), sender)
 		}
 	case <-ctx.Done():
