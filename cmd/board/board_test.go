@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -162,6 +163,25 @@ func TestBoard(t *testing.T) {
 	task, err := card.GetTask(ctx, &a2a.GetTaskRequest{ID: boardTask.TaskID})
 	if err != nil || len(task.History) != 3 {
 		t.Fatalf("GetTask: %v, %d messages", err, len(task.History))
+	}
+
+	// The web page and the summaries for its sidebar are served.
+	for path, want := range map[string]string{
+		"/":                     "<title>",
+		"/vendor/purify.min.js": "DOMPurify",
+		"/api/threads":          `"name":"flaky-tests","messages":1`,
+		"/api/participants":     `"name":"alice","messages":2`,
+		"/api/messages?limit=1": `"thanks @bob"`,
+	} {
+		resp, err := http.Get(srv.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if !strings.Contains(string(body), want) {
+			t.Errorf("GET %s: %q not in response", path, want)
+		}
 	}
 
 	// Earlier messages can be read again without affecting what is unread.

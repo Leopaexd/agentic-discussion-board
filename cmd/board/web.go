@@ -2,9 +2,10 @@ package main
 
 import (
 	"cmp"
-	_ "embed"
+	"embed"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"strconv"
 	"time"
@@ -12,8 +13,11 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
 )
 
-//go:embed index.html
-var indexHTML []byte
+// The web page: index.html, its scripts and styles, and the vendored
+// libraries it uses (marked for Markdown, DOMPurify to sanitize the result).
+//
+//go:embed web
+var webFiles embed.FS
 
 // pageSize is how many messages the web page loads at a time.
 const pageSize = 200
@@ -27,9 +31,18 @@ func newHandler(store *Store, publicURL string) (http.Handler, error) {
 		return nil, err
 	}
 
-	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Write(indexHTML)
+	web, err := fs.Sub(webFiles, "web")
+	if err != nil {
+		return nil, err
+	}
+	mux.Handle("/", http.FileServerFS(web))
+
+	// Who has posted and which threads exist, for the page's sidebar.
+	mux.HandleFunc("GET /api/participants", func(w http.ResponseWriter, r *http.Request) {
+		writeSummary(w, r, store, "author")
+	})
+	mux.HandleFunc("GET /api/threads", func(w http.ResponseWriter, r *http.Request) {
+		writeSummary(w, r, store, "thread")
 	})
 
 	// Post a message: {"author": "...", "thread": "...", "text": "..."}
@@ -120,6 +133,15 @@ func newHandler(store *Store, publicURL string) (http.Handler, error) {
 	mux.Handle(a2asrv.WellKnownAgentCardPath, a2asrv.NewStaticAgentCardHandler(card,
 		a2asrv.WithAgentCardCacheControl("public, max-age=3600")))
 	return mux, nil
+}
+
+func writeSummary(w http.ResponseWriter, r *http.Request, store *Store, column string) {
+	rows, err := store.Summary(r.Context(), column)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, rows)
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

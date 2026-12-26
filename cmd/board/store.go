@@ -170,6 +170,27 @@ func (s *Store) History(ctx context.Context, thread string, before int64, limit 
 	return msgs, err
 }
 
+// Summary is the activity of one author or in one thread.
+type Summary struct {
+	Name     string    `json:"name"`
+	Messages int       `json:"messages"`
+	LastID   int64     `json:"lastId"`
+	LastAt   time.Time `json:"lastAt"`
+}
+
+// Summary lists the authors or the threads of the board (column "author" or
+// "thread"), most recently active first.
+func (s *Store) Summary(ctx context.Context, column string) ([]Summary, error) {
+	if column != "author" && column != "thread" {
+		return nil, errors.New("unknown summary column")
+	}
+	rows, err := s.pool.Query(ctx, "SELECT "+column+", count(*), max(id), max(created_at) FROM messages GROUP BY 1 ORDER BY 3 DESC")
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[Summary])
+}
+
 // LastID returns the id of the newest message, or 0 for an empty board.
 func (s *Store) LastID(ctx context.Context) (id int64, err error) {
 	err = s.pool.QueryRow(ctx, "SELECT coalesce(max(id), 0) FROM messages").Scan(&id)
