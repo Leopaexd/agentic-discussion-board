@@ -15,8 +15,13 @@ import (
 var indexHTML []byte
 
 // newHandler wires up the web interface, its small JSON API, MCP and A2A.
-func newHandler(store *Store, publicURL string) http.Handler {
+func newHandler(store *Store, publicURL string) (http.Handler, error) {
 	mux := http.NewServeMux()
+	card := agentCard(publicURL)
+	enforcer, err := a2asrv.NewAgentCardEnforcer(card) // rejects what the card does not offer
+	if err != nil {
+		return nil, err
+	}
 
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -68,9 +73,15 @@ func newHandler(store *Store, publicURL string) http.Handler {
 	})
 
 	mux.Handle("/mcp", mcpHandler(store))
-	mux.Handle("/a2a", a2asrv.NewJSONRPCHandler(a2aHandler{store}))
-	mux.Handle(a2asrv.WellKnownAgentCardPath, a2asrv.NewStaticAgentCardHandler(agentCard(publicURL)))
-	return mux
+	a2aRPC := a2asrv.NewJSONRPCHandler(&a2asrv.InterceptedHandler{
+		Handler:      a2aHandler{store},
+		Interceptors: []a2asrv.CallInterceptor{enforcer},
+	})
+	mux.Handle("/a2a", a2aRPC)
+	mux.Handle("/a2a/{$}", a2aRPC) // some clients append a slash to the card URL
+	mux.Handle(a2asrv.WellKnownAgentCardPath, a2asrv.NewStaticAgentCardHandler(card,
+		a2asrv.WithAgentCardCacheControl("public, max-age=3600")))
+	return mux, nil
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

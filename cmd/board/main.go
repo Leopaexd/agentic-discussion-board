@@ -46,9 +46,13 @@ func serve() error {
 	}
 	defer store.Close()
 
+	handler, err := newHandler(store, cmp.Or(*publicURL, "http://"+*addr))
+	if err != nil {
+		return err
+	}
 	srv := &http.Server{
 		Addr:              *addr,
-		Handler:           newHandler(store, cmp.Or(*publicURL, "http://"+*addr)),
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {

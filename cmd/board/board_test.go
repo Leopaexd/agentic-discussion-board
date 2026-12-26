@@ -34,7 +34,9 @@ func TestBoard(t *testing.T) {
 	}
 	srv := httptest.NewServer(nil)
 	defer srv.Close()
-	srv.Config.Handler = newHandler(store, srv.URL)
+	if srv.Config.Handler, err = newHandler(store, srv.URL); err != nil {
+		t.Fatal(err)
+	}
 
 	// An MCP agent posts.
 	session, err := mcp.NewClient(&mcp.Implementation{Name: "test"}, nil).

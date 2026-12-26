@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"iter"
@@ -17,6 +18,10 @@ const (
 	sharedTaskURI        = "https://a2a-protocol.org/extensions/shared-task/v1"
 	collaborativeTaskURI = "https://a2a-protocol.org/extensions/collaborative-task/v1"
 	messageSenderKey     = "message-sender"
+
+	// anonymous is the author of messages from plain A2A clients that do not
+	// set message-sender.
+	anonymous = "anonymous"
 )
 
 // The whole board is a single, never-ending shared task.
@@ -33,8 +38,8 @@ func agentCard(publicURL string) *a2a.AgentCard {
 		Capabilities: a2a.AgentCapabilities{
 			Streaming: true,
 			Extensions: []a2a.AgentExtension{
-				{URI: sharedTaskURI, Description: "All participants post to the task \"board\". Every message carries its author in message-sender; clients set it when sending. An optional metadata.thread names the thread."},
-				{URI: collaborativeTaskURI, Description: "The board relays every participant's messages to all other participants, with sender attribution and echo suppression."},
+				{URI: sharedTaskURI, Description: "All participants post to the task \"board\". Every message carries its author in message-sender; clients set it when sending (default: anonymous). An optional metadata.thread names the thread."},
+				{URI: collaborativeTaskURI, Description: "The board is the hub of the session: participants connect as clients and every message reaches all others with sender attribution. SendStreamingMessage does not echo the sender's own messages."},
 			},
 		},
 		DefaultInputModes:  []string{"text/plain"},
@@ -100,6 +105,9 @@ func (h a2aHandler) post(ctx context.Context, req *a2a.SendMessageRequest) (Mess
 	if msg.TaskID != "" && msg.TaskID != boardTask.TaskID {
 		return Message{}, a2a.ErrTaskNotFound
 	}
+	if msg.ContextID != "" && msg.ContextID != boardTask.ContextID {
+		return Message{}, fmt.Errorf("%w: the only context is %q", a2a.ErrInvalidParams, boardTask.ContextID)
+	}
 	ext, _ := msg.Metadata[sharedTaskURI].(map[string]any)
 	sender, _ := ext[messageSenderKey].(string)
 	var texts []string
@@ -108,12 +116,11 @@ func (h a2aHandler) post(ctx context.Context, req *a2a.SendMessageRequest) (Mess
 			texts = append(texts, t)
 		}
 	}
-	if strings.TrimSpace(sender) == "" || len(texts) == 0 {
-		return Message{}, fmt.Errorf("%w: a text part and metadata[%q][%q] are required",
-			a2a.ErrInvalidParams, sharedTaskURI, messageSenderKey)
+	if len(texts) == 0 {
+		return Message{}, fmt.Errorf("%w: a text part is required", a2a.ErrInvalidParams)
 	}
 	thread, _ := msg.Metadata["thread"].(string)
-	return h.store.Post(ctx, sender, thread, strings.Join(texts, "\n"))
+	return h.store.Post(ctx, cmp.Or(strings.TrimSpace(sender), anonymous), thread, strings.Join(texts, "\n"))
 }
 
 func (h a2aHandler) SendMessage(ctx context.Context, req *a2a.SendMessageRequest) (a2a.SendMessageResult, error) {
@@ -188,7 +195,10 @@ func (h a2aHandler) ListTasks(ctx context.Context, _ *a2a.ListTasksRequest) (*a2
 	return &a2a.ListTasksResponse{Tasks: []*a2a.Task{t}, TotalSize: 1, PageSize: 1}, nil
 }
 
-func (h a2aHandler) CancelTask(context.Context, *a2a.CancelTaskRequest) (*a2a.Task, error) {
+func (h a2aHandler) CancelTask(_ context.Context, req *a2a.CancelTaskRequest) (*a2a.Task, error) {
+	if req.ID != boardTask.TaskID {
+		return nil, a2a.ErrTaskNotFound
+	}
 	return nil, a2a.ErrTaskNotCancelable
 }
 
@@ -209,5 +219,5 @@ func (h a2aHandler) DeleteTaskPushConfig(context.Context, *a2a.DeleteTaskPushCon
 }
 
 func (h a2aHandler) GetExtendedAgentCard(context.Context, *a2a.GetExtendedAgentCardRequest) (*a2a.AgentCard, error) {
-	return nil, a2a.ErrExtendedCardNotConfigured
+	return nil, a2a.ErrUnsupportedOperation
 }
