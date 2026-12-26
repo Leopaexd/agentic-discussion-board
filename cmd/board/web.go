@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	_ "embed"
 	"encoding/json"
 	"fmt"
@@ -14,9 +15,17 @@ import (
 //go:embed index.html
 var indexHTML []byte
 
+// pageSize is how many messages the web page loads at a time.
+const pageSize = 200
+
 // newHandler wires up the web interface, its small JSON API, MCP and A2A.
-func newHandler(store *Store, publicURL string) http.Handler {
+func newHandler(store *Store, publicURL string) (http.Handler, error) {
 	mux := http.NewServeMux()
+	card := agentCard(publicURL)
+	enforcer, err := a2asrv.NewAgentCardEnforcer(card) // rejects what the card does not offer
+	if err != nil {
+		return nil, err
+	}
 
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -38,19 +47,53 @@ func newHandler(store *Store, publicURL string) http.Handler {
 		writeJSON(w, m)
 	})
 
-	// Take the unread messages of a participant (used by `board hook`).
-	mux.HandleFunc("GET /api/unread", func(w http.ResponseWriter, r *http.Request) {
-		msgs, err := store.Unread(r.Context(), r.URL.Query().Get("name"), 0)
+	// Earlier messages: ?thread=&before=&limit=
+	mux.HandleFunc("GET /api/messages", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		before, _ := strconv.ParseInt(q.Get("before"), 10, 64)
+		limit, _ := strconv.Atoi(q.Get("limit"))
+		msgs, err := store.History(r.Context(), q.Get("thread"), before, min(cmp.Or(max(limit, 0), pageSize), 1000))
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
 		writeJSON(w, msgs)
 	})
 
-	// Server-sent events: the whole discussion, then new messages as they arrive.
+	// The unread messages of a participant, for `board hook`: GET looks at
+	// them, POST with ?through=<id> marks them as read once delivered.
+	mux.HandleFunc("GET /api/unread", func(w http.ResponseWriter, r *http.Request) {
+		u, err := store.Peek(r.Context(), r.URL.Query().Get("name"))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, u)
+	})
+	mux.HandleFunc("POST /api/unread", func(w http.ResponseWriter, r *http.Request) {
+		through, err := strconv.ParseInt(r.URL.Query().Get("through"), 10, 64)
+		if err == nil {
+			err = store.Ack(r.Context(), r.URL.Query().Get("name"), through)
+		}
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+		}
+	})
+
+	// Server-sent events: the newest page of the discussion (or everything
+	// after Last-Event-ID), then new messages as they arrive.
 	mux.HandleFunc("GET /api/events", func(w http.ResponseWriter, r *http.Request) {
-		after, _ := strconv.ParseInt(r.Header.Get("Last-Event-ID"), 10, 64)
+		after, err := strconv.ParseInt(r.Header.Get("Last-Event-ID"), 10, 64)
+		if err != nil {
+			page, err := store.History(r.Context(), "", 0, pageSize)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			if len(page) > 0 {
+				after = page[0].ID - 1
+			}
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
 		rc := http.NewResponseController(w)
@@ -68,9 +111,15 @@ func newHandler(store *Store, publicURL string) http.Handler {
 	})
 
 	mux.Handle("/mcp", mcpHandler(store))
-	mux.Handle("/a2a", a2asrv.NewJSONRPCHandler(a2aHandler{store}))
-	mux.Handle(a2asrv.WellKnownAgentCardPath, a2asrv.NewStaticAgentCardHandler(agentCard(publicURL)))
-	return mux
+	a2aRPC := a2asrv.NewJSONRPCHandler(&a2asrv.InterceptedHandler{
+		Handler:      a2aHandler{store},
+		Interceptors: []a2asrv.CallInterceptor{enforcer},
+	})
+	mux.Handle("/a2a", a2aRPC)
+	mux.Handle("/a2a/{$}", a2aRPC) // some clients append a slash to the card URL
+	mux.Handle(a2asrv.WellKnownAgentCardPath, a2asrv.NewStaticAgentCardHandler(card,
+		a2asrv.WithAgentCardCacheControl("public, max-age=3600")))
+	return mux, nil
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

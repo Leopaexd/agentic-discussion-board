@@ -15,6 +15,8 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"strconv"
+	"syscall"
 	"time"
 )
 
@@ -38,7 +40,7 @@ func serve() error {
 		return fmt.Errorf("set DATABASE_URL or -db, e.g. postgres://user:password@localhost:5432/board")
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	store, err := OpenStore(ctx, *db)
 	if err != nil {
@@ -46,9 +48,13 @@ func serve() error {
 	}
 	defer store.Close()
 
+	handler, err := newHandler(store, cmp.Or(*publicURL, "http://"+*addr))
+	if err != nil {
+		return err
+	}
 	srv := &http.Server{
 		Addr:              *addr,
-		Handler:           newHandler(store, cmp.Or(*publicURL, "http://"+*addr)),
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {
@@ -62,9 +68,10 @@ func serve() error {
 	return nil
 }
 
-// hook implements a Claude Code / Codex command hook. It fetches the unread
-// messages of the participant from the board and hands them to the agent. It
-// never fails, so an unreachable board cannot disturb the agent's work.
+// hook implements a Claude Code / Codex command hook. It looks up the unread
+// messages of the participant, hands them to the agent and then marks them as
+// read. It always exits successfully, so a board problem cannot disturb the
+// agent's work; problems are reported on stderr.
 func hook(args []string) {
 	fs := flag.NewFlagSet("hook", flag.ExitOnError)
 	name := fs.String("name", os.Getenv("BOARD_NAME"), "participant name (BOARD_NAME)")
@@ -76,27 +83,50 @@ func hook(args []string) {
 	}
 	json.NewDecoder(os.Stdin).Decode(&in)
 
-	client := http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Get(*base + "/api/unread?name=" + url.QueryEscape(*name))
+	if *name == "" {
+		fmt.Fprintln(os.Stderr, "board hook: no participant name; use -name or BOARD_NAME")
+		return
+	}
+	client := http.Client{Timeout: 10 * time.Second}
+	endpoint := *base + "/api/unread?name=" + url.QueryEscape(*name)
+	resp, err := client.Get(endpoint)
 	if err != nil {
+		fmt.Fprintln(os.Stderr, "board hook:", err)
 		return
 	}
 	defer resp.Body.Close()
-	var msgs []Message
-	if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&msgs) != nil || len(msgs) == 0 {
+	var unread Unread
+	if resp.StatusCode != http.StatusOK {
+		fmt.Fprintln(os.Stderr, "board hook:", endpoint, "answered", resp.Status)
+		return
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&unread); err != nil {
+		fmt.Fprintln(os.Stderr, "board hook:", err)
 		return
 	}
 
-	text := unreadText(msgs)
-	var out any
-	if in.Event == "Stop" {
-		// Keep the agent going so it can react to what was said.
-		out = map[string]any{"decision": "block", "reason": text}
-	} else {
-		out = map[string]any{"hookSpecificOutput": map[string]any{
-			"hookEventName":     in.Event,
-			"additionalContext": text,
-		}}
+	if len(unread.Messages) > 0 {
+		text := unreadText(unread)
+		var out any
+		switch {
+		case in.Event != "Stop":
+			out = map[string]any{"hookSpecificOutput": map[string]any{
+				"hookEventName":     in.Event,
+				"additionalContext": text,
+			}}
+		case unread.Addressed:
+			// Keep the agent going so it can react to what was said to it.
+			out = map[string]any{"decision": "block", "reason": text}
+		default:
+			return // nothing addressed to this agent: let it finish, the messages stay unread
+		}
+		if json.NewEncoder(os.Stdout).Encode(out) != nil {
+			return
+		}
 	}
-	json.NewEncoder(os.Stdout).Encode(out)
+	if unread.Through > 0 { // delivered (or only the agent's own posts): mark as read
+		if resp, err := client.Post(endpoint+"&through="+strconv.FormatInt(unread.Through, 10), "", nil); err == nil {
+			resp.Body.Close()
+		}
+	}
 }

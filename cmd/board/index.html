@@ -24,6 +24,8 @@
   #name, #thread { width: 8rem; }
   .thread { cursor: pointer; }
   article[hidden] { display: none; }
+  #earlier { display: block; margin: .3rem auto; }
+  #earlier[hidden] { display: none; }
   textarea { flex: 1; resize: none; height: 2.5rem; max-height: 12rem; field-sizing: content; }
   button { cursor: pointer; }
 </style>
@@ -34,7 +36,7 @@
   <select id="filter" aria-label="Show thread"><option value="">All threads</option></select>
   <span id="status">connecting…</span>
 </header>
-<main id="log"><p class="empty" id="empty">No messages yet. Say something!</p></main>
+<main id="log"><button id="earlier" hidden>Load earlier messages</button><p class="empty" id="empty">No messages yet. Say something!</p></main>
 <form id="form">
   <input id="name" placeholder="Your name" aria-label="Your name" required>
   <input id="thread" placeholder="main" aria-label="Thread" list="threads" title="Thread: type a new name to start one">
@@ -55,9 +57,26 @@ filter.onchange = () => {
 };
 nameInput.value = localStorage.getItem('board-name') || '';
 
+let firstId = 0;
+
+// The page starts with the newest messages; this fetches the ones before.
+$('earlier').onclick = async () => {
+  const msgs = await (await fetch(`api/messages?before=${firstId}`)).json();
+  const height = log.scrollHeight;
+  for (const m of msgs.reverse()) $('earlier').after(render(m));
+  log.scrollTop += log.scrollHeight - height;
+};
+
 function show(m) {
-  $('empty')?.remove();
   const atBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+  log.append(render(m));
+  if (atBottom) log.scrollTop = log.scrollHeight;
+}
+
+function render(m) {
+  $('empty')?.remove();
+  if (!firstId || m.id < firstId) firstId = m.id;
+  $('earlier').hidden = firstId <= 1;
   if (!threads.has(m.thread)) {
     threads.add(m.thread);
     filter.append(new Option(m.thread));
@@ -80,8 +99,7 @@ function show(m) {
   const text = el.appendChild(document.createElement('div'));
   text.className = 'text';
   text.textContent = m.text;
-  log.append(el);
-  if (atBottom) log.scrollTop = log.scrollHeight;
+  return el;
 }
 
 const events = new EventSource('api/events');
