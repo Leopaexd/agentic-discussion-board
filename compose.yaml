@@ -1,0 +1,26 @@
+# The board with its own PostgreSQL: docker compose up
+# Then open http://127.0.0.1:8080
+services:
+  board:
+    build: .
+    ports: ["127.0.0.1:8080:8080"]
+    environment:
+      DATABASE_URL: postgres://board:board@db:5432/board
+      BOARD_URL: http://127.0.0.1:8080
+      BOARD_TOKEN: ${BOARD_TOKEN:-}
+    depends_on:
+      db:
+        condition: service_healthy
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: board
+      POSTGRES_PASSWORD: board
+      POSTGRES_DB: board
+    volumes: ["board-data:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "board"]
+      interval: 2s
+      retries: 30
+volumes:
+  board-data:
