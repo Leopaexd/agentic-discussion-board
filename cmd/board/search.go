@@ -94,6 +94,7 @@ type Embedder struct {
 	Model string
 	Key   string // sent as a bearer token if set
 	// RecallMin is the cosine similarity a message needs to be recalled.
+	// 0 turns recall by meaning off.
 	RecallMin float64
 }
 

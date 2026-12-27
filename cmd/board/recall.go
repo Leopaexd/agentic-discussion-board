@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
-	"path"
 	"regexp"
 	"slices"
 	"strings"
@@ -18,24 +17,38 @@ import (
 // close in meaning to what it was asked or just posted, and ones that mention
 // a file it is working with. It stays quiet unless something fits well.
 const (
-	recallLimit   = 3               // most messages recalled at once
-	recallTimeout = 5 * time.Second // the agent is waiting
+	recallLimit     = 3               // most messages recalled at once
+	recallPerFile   = 2               // most messages recalled for one file within recallAgain
+	recallTimeout   = 5 * time.Second // limit for the whole of a recall
+	recallEmbedTime = 2 * time.Second // limit for the embeddings API: the agent is waiting
+	recallPause     = time.Minute     // how long to leave out meaning after the API failed
 	// recallAgain is how long a message that a participant has received, in
 	// any way, is not recalled to it. After that it may have left its context.
 	recallAgain = time.Hour
-	// defaultRecallMin is the cosine similarity a message needs. Measured with
-	// text-embedding-3-small: unrelated prompts reach 0.34, related ones 0.42.
-	defaultRecallMin = 0.4
 )
+
+// recallMin holds the cosine similarity a message needs, for the models it has
+// been measured with. With text-embedding-3-small, unrelated prompts reach
+// 0.34 and related ones start at 0.42. Models differ too much to guess.
+var recallMin = map[string]float64{"text-embedding-3-small": 0.4}
 
 type recallRequest struct {
 	Text  string   `json:"text"`
 	Files []string `json:"files"`
 }
 
+// recallsByMeaning reports whether a text can be used to recall messages.
+func (s *Store) recallsByMeaning() bool { return s.embedder != nil && s.embedder.RecallMin > 0 }
+
+// notReceived leaves out messages that the reader $1 has received lately. It
+// belongs inside the queries that pick candidates: applied afterwards,
+// messages the reader knows would crowd out the ones it has never seen.
+const notReceived = `NOT EXISTS (
+	SELECT FROM received r WHERE r.reader = $1 AND r.message_id = messages.id AND r.at > now() - $3::interval)`
+
 // Recall returns up to recallLimit earlier messages by others that fit the
-// text or mention one of the files, and notes that the reader has received
-// them. Unread messages are left out: they are delivered anyway.
+// text or mention one of the files. Unread messages are left out: they are
+// delivered anyway. Call Recalled once the messages have been delivered.
 func (s *Store) Recall(ctx context.Context, reader, text string, files []string) ([]Message, error) {
 	ctx, cancel := context.WithTimeout(ctx, recallTimeout)
 	defer cancel()
@@ -55,52 +68,70 @@ func (s *Store) Recall(ctx context.Context, reader, text string, files []string)
 		return err
 	}
 	for _, file := range files {
-		// Only the newest two mentions of a file count, so working on it for
-		// long does not bring up one old message after another.
+		// What has been recalled for a file counts against its limit, so
+		// working on it for long does not bring up one message after another.
+		const mentionsFile = `strpos(body, $4) > 0 AND body ~ $5`
 		if err := collect(`
-			SELECT id FROM messages WHERE author <> $1 AND id <= $2
-				AND strpos(body, $3) > 0 AND body ~ $4 ORDER BY id DESC LIMIT 2`,
-			reader, lastRead, file, `(^|[^\w.-])`+regexp.QuoteMeta(file)+`($|[^\w-])`); err != nil {
+			SELECT id FROM messages
+			WHERE author <> $1 AND id <= $2 AND `+mentionsFile+` AND `+notReceived+`
+			ORDER BY id DESC LIMIT greatest(0, $6 - (
+				SELECT count(*) FROM messages JOIN received r ON r.message_id = id
+				WHERE r.reader = $1 AND r.recalled AND r.at > now() - $3::interval AND `+mentionsFile+`))`,
+			reader, lastRead, recallAgain, file, `(^|[^\w.-])`+regexp.QuoteMeta(file)+`($|[^\w-])`, recallPerFile); err != nil {
 			return nil, err
 		}
 	}
-	if text = strings.TrimSpace(text); text != "" && s.embedder != nil {
-		vectors, err := s.embedder.embed(ctx, []string{text})
-		if err != nil {
-			return nil, err
-		}
-		if err := collect(`
-			SELECT id FROM embeddings JOIN messages ON id = message_id
-			WHERE model = $1 AND author <> $2 AND id <= $3 AND 1 - (embedding <=> $4::vector) >= $5
-			ORDER BY embedding <=> $4::vector LIMIT 10`,
-			s.embedder.Model, reader, lastRead, vectors[0], s.embedder.RecallMin); err != nil {
-			return nil, err
+	if text = strings.TrimSpace(text); text != "" && s.recallsByMeaning() {
+		if vector := s.recallVector(ctx, text); vector != "" {
+			if err := collect(`
+				SELECT id FROM embeddings JOIN messages ON id = message_id
+				WHERE author <> $1 AND id <= $2 AND model = $4 AND 1 - (embedding <=> $5::vector) >= $6 AND `+notReceived+`
+				ORDER BY embedding <=> $5::vector LIMIT $7`,
+				reader, lastRead, recallAgain, s.embedder.Model, vector, s.embedder.RecallMin, recallLimit); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	msgs, err := selectMessages(ctx, s.pool, `
-		WHERE id = ANY($1) AND NOT EXISTS (
-			SELECT FROM received WHERE reader = $2 AND message_id = id AND at > now() - $3::interval)
-		ORDER BY array_position($1, id) LIMIT $4`, ids, reader, recallAgain, recallLimit)
-	if err != nil || len(msgs) == 0 {
-		return nil, err
-	}
+	msgs, err := selectMessages(ctx, s.pool,
+		"WHERE id = ANY($1) ORDER BY array_position($1, id) LIMIT $2", ids, recallLimit)
 	slices.SortFunc(msgs, func(a, b Message) int { return int(a.ID - b.ID) })
-	got := make([]int64, len(msgs))
-	for i, m := range msgs {
-		got[i] = m.ID
+	return msgs, err
+}
+
+// recallVector embeds a text for a recall. It returns "" when the embeddings
+// API fails or is slow, and does not ask again for a while: recall is an
+// extra, and nobody should wait for it over and over.
+func (s *Store) recallVector(ctx context.Context, text string) string {
+	if time.Now().UnixNano() < s.recallPaused.Load() {
+		return ""
 	}
-	return msgs, received(ctx, s.pool, reader, "id = ANY($2)", got)
+	ectx, cancel := context.WithTimeout(ctx, recallEmbedTime)
+	defer cancel()
+	vectors, err := s.embedder.embed(ectx, []string{text})
+	if err != nil {
+		if ctx.Err() == nil { // not the caller giving up
+			s.recallPaused.Store(time.Now().Add(recallPause).UnixNano())
+			slog.Warn("recall by meaning paused for a minute", "err", err)
+		}
+		return ""
+	}
+	return vectors[0]
+}
+
+// Recalled notes that a reader has been given recalled messages.
+func (s *Store) Recalled(ctx context.Context, reader string, ids []int64) error {
+	return received(ctx, s.pool, strings.TrimSpace(reader), true, "id = ANY($3)", ids)
 }
 
 // received notes that a reader has just been given the messages that match
 // where, and forgets what it was given too long ago to matter.
-func received(ctx context.Context, q querier, reader, where string, args ...any) error {
+func received(ctx context.Context, q querier, reader string, recalled bool, where string, args ...any) error {
 	_, err := q.Exec(ctx, `
-		INSERT INTO received (reader, message_id) SELECT $1, id FROM messages WHERE `+where+`
-		ON CONFLICT (reader, message_id) DO UPDATE SET at = now()`, append([]any{reader}, args...)...)
+		INSERT INTO received (reader, message_id, recalled) SELECT $1, id, $2 FROM messages WHERE `+where+`
+		ON CONFLICT (reader, message_id) DO UPDATE SET at = now(), recalled = excluded.recalled`, append([]any{reader, recalled}, args...)...)
 	if err != nil {
 		return err
 	}
@@ -130,7 +161,20 @@ func (s *Store) recallAfterPost(ctx context.Context, m Message) string {
 	if err != nil {
 		slog.Warn("recall failed", "err", err)
 	}
+	if len(msgs) > 0 {
+		if err := s.Recalled(ctx, m.Author, idsOf(msgs)); err != nil {
+			slog.Warn("could not note recalled messages", "err", err)
+		}
+	}
 	return recallText(msgs)
+}
+
+func idsOf(msgs []Message) []int64 {
+	ids := make([]int64, len(msgs))
+	for i, m := range msgs {
+		ids[i] = m.ID
+	}
+	return ids
 }
 
 var fileName = regexp.MustCompile(`[\w.-]*[A-Za-z0-9_-]\.[A-Za-z][A-Za-z0-9]{0,7}\b`)
@@ -147,7 +191,7 @@ func filesIn(toolInput, toolResponse json.RawMessage) (files []string) {
 		return nil
 	}
 	if in.FilePath != "" {
-		return []string{path.Base(in.FilePath)}
+		return []string{in.FilePath[strings.LastIndexAny(in.FilePath, `/\`)+1:]} // also on Windows
 	}
 	if in.Command == nil {
 		return nil

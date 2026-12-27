@@ -163,6 +163,17 @@ func newHandler(store *Store, publicURL, token string) (http.Handler, error) {
 		}
 		writeJSON(w, msgs)
 	})
+	// The ids of recalled messages, once they have been delivered: [12, 40]
+	mux.HandleFunc("POST /api/recalled", func(w http.ResponseWriter, r *http.Request) {
+		var ids []int64
+		err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&ids)
+		if err == nil {
+			err = store.Recalled(r.Context(), r.URL.Query().Get("name"), ids)
+		}
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+		}
+	})
 
 	// Server-sent events: the newest page of the discussion (or everything
 	// after Last-Event-ID), then new messages as they arrive.
