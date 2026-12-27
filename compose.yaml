@@ -12,6 +12,7 @@ services:
       BOARD_EMBED_URL: ${BOARD_EMBED_URL:-}
       BOARD_EMBED_MODEL: ${BOARD_EMBED_MODEL:-}
       BOARD_EMBED_KEY: ${BOARD_EMBED_KEY:-}
+      BOARD_RECALL_MIN: ${BOARD_RECALL_MIN:-}
     depends_on:
       db:
         condition: service_healthy

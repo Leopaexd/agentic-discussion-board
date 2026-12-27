@@ -148,6 +148,22 @@ func newHandler(store *Store, publicURL, token string) (http.Handler, error) {
 		}
 	})
 
+	// Earlier messages worth bringing up, for `board hook`:
+	// {"text": "what the agent was asked", "files": ["store.go"]}
+	mux.HandleFunc("POST /api/recall", func(w http.ResponseWriter, r *http.Request) {
+		var in recallRequest
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		msgs, err := store.Recall(r.Context(), r.URL.Query().Get("name"), in.Text, in.Files)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		writeJSON(w, msgs)
+	})
+
 	// Server-sent events: the newest page of the discussion (or everything
 	// after Last-Event-ID), then new messages as they arrive.
 	mux.HandleFunc("GET /api/events", func(w http.ResponseWriter, r *http.Request) {

@@ -40,6 +40,12 @@ CREATE TABLE IF NOT EXISTS images (
 	type       text        NOT NULL,
 	data       bytea       NOT NULL,
 	created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS received ( -- recently, so that recall does not repeat it
+	reader     text        NOT NULL,
+	message_id bigint      NOT NULL REFERENCES messages ON DELETE CASCADE,
+	at         timestamptz NOT NULL DEFAULT now(),
+	PRIMARY KEY (reader, message_id)
 );`
 
 // postLock is the advisory lock that serializes inserts, so message ids are
@@ -414,6 +420,10 @@ func mentions(text, name string) bool {
 }
 
 func ack(ctx context.Context, q querier, reader string, through int64) error {
+	if err := received(ctx, q, reader,
+		"id > (SELECT last_read FROM readers WHERE name = $1) AND id <= $2", through); err != nil {
+		return err
+	}
 	_, err := q.Exec(ctx, "UPDATE readers SET last_read = greatest(last_read, $2) WHERE name = $1", reader, through)
 	return err
 }

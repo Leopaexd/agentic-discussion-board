@@ -145,7 +145,7 @@ func TestToken(t *testing.T) {
 	}
 
 	// The hook needs the token and sends it.
-	if err := runHook(strings.NewReader(`{}`), io.Discard, "a", srv.URL, ""); err == nil || !strings.Contains(err.Error(), "401") {
+	if err := runHook(strings.NewReader(`{}`), io.Discard, "a", srv.URL, "", true); err == nil || !strings.Contains(err.Error(), "401") {
 		t.Errorf("hook without token: %v", err)
 	}
 }
@@ -282,7 +282,7 @@ func TestBoard(t *testing.T) {
 		if out == nil {
 			out = &buf
 		}
-		if err := runHook(strings.NewReader(`{"hook_event_name":"`+event+`"}`), out, name, srv.URL, ""); err != nil && out == &buf {
+		if err := runHook(strings.NewReader(`{"hook_event_name":"`+event+`"}`), out, name, srv.URL, "", true); err != nil && out == &buf {
 			t.Fatal(err)
 		}
 		return buf.String()
@@ -500,7 +500,7 @@ func TestSearch(t *testing.T) {
 		json.NewEncoder(w).Encode(map[string]any{"data": data})
 	}))
 	defer api.Close()
-	if err := store.EnableSemanticSearch(ctx, &Embedder{URL: api.URL, Model: "m", Key: "k"}); err != nil {
+	if err := store.EnableSemanticSearch(ctx, &Embedder{URL: api.URL, Model: "m", Key: "k", RecallMin: 0.9}); err != nil {
 		t.Skip(err)
 	}
 	if _, err := store.Post(ctx, "bob", "", "Boats again"); err != nil { // embedded as it arrives
@@ -517,9 +517,79 @@ func TestSearch(t *testing.T) {
 	if ids, related := search("parser"); ids[0] != 1 || related[0] {
 		t.Errorf("a word match is not first: %v %v", ids, related)
 	}
+
+	// Recall by meaning: relevant messages by others, once, and nothing when
+	// nothing fits or the message is still unread.
+	recall := func(reader, text string, files ...string) (ids []int64) {
+		t.Helper()
+		msgs, err := store.Recall(ctx, reader, text, files)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range msgs {
+			ids = append(ids, m.ID)
+		}
+		return ids
+	}
+	if ids := recall("zoe", "repair the ship"); len(ids) != 0 {
+		t.Errorf("recalled unread messages %v", ids)
+	}
+	if err := store.Ack(ctx, "zoe", 4); err != nil {
+		t.Fatal(err)
+	}
+	if ids := recall("zoe", "repair the ship"); len(ids) != 0 {
+		t.Errorf("recalled messages just received: %v", ids)
+	}
+	if _, err := store.pool.Exec(ctx, "UPDATE received SET at = now() - interval '2 hours'"); err != nil {
+		t.Fatal(err)
+	}
+	if ids := recall("zoe", "repair the ship"); !slices.Equal(ids, []int64{2, 4}) {
+		t.Errorf("recalled %v, want [2 4]", ids)
+	}
+	if ids := recall("zoe", "repair the ship"); len(ids) != 0 {
+		t.Errorf("recalled again: %v", ids)
+	}
+
 	down = true
 	if ids, _ := search("parser"); !slices.Equal(ids, []int64{1}) { // falls back to words
 		t.Errorf("with the embeddings API down, search found %v, want [1]", ids)
+	}
+}
+
+// TestFileRecall covers what the hook brings up while an agent works with files.
+func TestFileRecall(t *testing.T) {
+	ctx, store, srv := testBoard(t)
+	for _, text := range []string{"store.go: the cursor must never skip", "my_store.go is unrelated", "see cmd/board/store.go.", "restore.gob"} {
+		if _, err := store.Post(ctx, "bob", "", text); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.Take(ctx, "amy", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.pool.Exec(ctx, "DELETE FROM received"); err != nil {
+		t.Fatal(err)
+	}
+	run := func(input string, recall bool) string {
+		t.Helper()
+		var out bytes.Buffer
+		if err := runHook(strings.NewReader(`{"hook_event_name":"PostToolUse","tool_input":`+input+`}`), &out, "amy", srv.URL, "", recall); err != nil {
+			t.Fatal(err)
+		}
+		return out.String()
+	}
+	if got := run(`{"command":"sed -n 1,20p cmd/board/store.go"}`, false); got != "" {
+		t.Errorf("with recall off the hook printed %q", got)
+	}
+	got := run(`{"command":"sed -n 1,20p cmd/board/store.go"}`, true)
+	if !strings.Contains(got, "#1 ") || !strings.Contains(got, "#3 ") || strings.Contains(got, "#2 ") || strings.Contains(got, "#4 ") {
+		t.Errorf("working on store.go brought up %q, want #1 and #3", got)
+	}
+	if got := run(`{"file_path":"/src/cmd/board/store.go"}`, true); got != "" {
+		t.Errorf("brought up again: %q", got)
+	}
+	if got := filesIn(json.RawMessage(`{"command":["bash","-lc","go test ./... && cat a/b.txt x.go x.go"]}`), json.RawMessage(`{"stdout":"ok\ny.py\n"}`)); !slices.Equal(got, []string{"b.txt", "x.go", "y.py"}) {
+		t.Errorf("filesIn = %v", got)
 	}
 }
 
