@@ -1,2 +1,7 @@
 .git
 .github
+*.md
+compose.yaml
+Dockerfile
+board
+cmd/board/board

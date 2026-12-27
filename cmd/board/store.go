@@ -4,12 +4,15 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"iter"
 	"log/slog"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -28,7 +31,8 @@ CREATE TABLE IF NOT EXISTS readers (
 	last_read bigint NOT NULL DEFAULT 0
 );
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS thread text NOT NULL DEFAULT 'main';
-ALTER TABLE readers ADD COLUMN IF NOT EXISTS last_seen timestamptz NOT NULL DEFAULT now();`
+ALTER TABLE readers ADD COLUMN IF NOT EXISTS last_seen timestamptz NOT NULL DEFAULT 'epoch';
+ALTER TABLE readers ALTER COLUMN last_seen SET DEFAULT now();`
 
 // postLock is the advisory lock that serializes inserts, so message ids are
 // committed in order and a reader's cursor can never skip a message.
@@ -118,8 +122,11 @@ func (s *Store) Post(ctx context.Context, author, thread, text string) (Message,
 		Thread: cmp.Or(strings.TrimSpace(thread), defaultThread),
 		Text:   strings.TrimSpace(text),
 	}
-	if m.Author == "" || m.Text == "" {
-		return m, errors.New("author and text are required")
+	if m.Text == "" {
+		return m, errors.New("text is required")
+	}
+	if err := cmp.Or(checkName("author", m.Author), checkName("thread", m.Thread)); err != nil {
+		return m, err
 	}
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", int64(postLock)); err != nil {
@@ -154,6 +161,15 @@ func selectMessages(ctx context.Context, q querier, where string, args ...any) (
 		err := row.Scan(&m.ID, &m.Author, &m.Thread, &m.Text, &m.CreatedAt)
 		return m, err
 	})
+}
+
+// checkName reports whether a participant or thread name is usable: names
+// are short, single-line labels.
+func checkName(kind, name string) error {
+	if name == "" || utf8.RuneCountInString(name) > 64 || strings.ContainsFunc(name, unicode.IsControl) {
+		return fmt.Errorf("%s name must be 1 to 64 characters on one line", kind)
+	}
+	return nil
 }
 
 // Since returns all messages with an id greater than after, oldest first.
@@ -242,6 +258,11 @@ const (
 	unreadBatch      = 100              // most messages handed to a reader at once
 	newReaderBacklog = 20               // how far back a new reader starts
 	queryTimeout     = 10 * time.Second // limit for one unread query
+
+	// presenceWindow is how recently a participant must have posted or read
+	// to count as present. A waiting reader refreshes itself well within it.
+	presenceWindow  = 2 * time.Minute
+	presenceRefresh = presenceWindow / 3
 )
 
 // Unread is what a reader has not received yet.
@@ -254,8 +275,8 @@ type Unread struct {
 	// Addressed reports that a message mentions the reader as @name, or is in
 	// a thread other than main that the reader has posted in.
 	Addressed bool `json:"addressed"`
-	// Present is how many other participants were active in the last two
-	// minutes. It is only counted when there are no messages.
+	// Present is how many other participants posted or read within
+	// presenceWindow. It is only counted when there are no messages.
 	Present int `json:"present"`
 }
 
@@ -277,7 +298,9 @@ func (s *Store) Ack(ctx context.Context, reader string, through int64) error {
 // request is cancelled first.
 func (s *Store) Take(ctx context.Context, reader string, wait time.Duration) (u Unread, err error) {
 	deadline := time.After(wait)
-	for {
+	refresh := time.NewTicker(presenceRefresh)
+	defer refresh.Stop()
+	for last := wait <= 0; ; {
 		changed := s.waiter()
 		qctx, cancel := context.WithTimeout(ctx, queryTimeout)
 		err = pgx.BeginFunc(qctx, s.pool, func(tx pgx.Tx) error {
@@ -290,32 +313,44 @@ func (s *Store) Take(ctx context.Context, reader string, wait time.Duration) (u 
 		if err != nil {
 			return Unread{}, err
 		}
-		if len(u.Messages) > 0 {
+		if len(u.Messages) > 0 || last {
 			return u, nil
 		}
 		select {
 		case <-changed:
+		case <-refresh.C: // look again, which also keeps the reader present
 		case <-deadline:
-			return u, nil
+			last = true // one more look, so the answer is current
 		case <-ctx.Done():
 			return u, nil
 		}
 	}
 }
 
-func peek(ctx context.Context, q querier, reader string) (u Unread, err error) {
-	reader = strings.TrimSpace(reader)
-	if reader == "" {
-		return u, errors.New("reader name is required")
+// Seen records that a participant is here, without reading anything.
+func (s *Store) Seen(ctx context.Context, reader string) error {
+	_, err := touch(ctx, s.pool, strings.TrimSpace(reader))
+	return err
+}
+
+// touch registers the reader if it is new, a little before the end of the
+// board, notes that it is active, and returns its read cursor. Inside a
+// transaction this also locks the reader's row.
+func touch(ctx context.Context, q querier, reader string) (lastRead int64, err error) {
+	if err := checkName("participant", reader); err != nil {
+		return 0, err
 	}
-	// Register a new reader a little before the end of the board. Inside a
-	// transaction this also locks the reader's row.
-	var lastRead int64
 	err = q.QueryRow(ctx, `
 		INSERT INTO readers (name, last_read) VALUES ($1,
 			coalesce((SELECT id FROM messages ORDER BY id DESC OFFSET $2 LIMIT 1), 0))
 		ON CONFLICT (name) DO UPDATE SET last_seen = now()
 		RETURNING last_read`, reader, newReaderBacklog).Scan(&lastRead)
+	return lastRead, err
+}
+
+func peek(ctx context.Context, q querier, reader string) (u Unread, err error) {
+	reader = strings.TrimSpace(reader)
+	lastRead, err := touch(ctx, q, reader)
 	if err != nil {
 		return u, err
 	}
@@ -336,8 +371,11 @@ func peek(ctx context.Context, q querier, reader string) (u Unread, err error) {
 	}
 	if len(u.Messages) == 0 {
 		return u, q.QueryRow(ctx, `
-			SELECT count(*) FROM readers
-			WHERE name <> $1 AND last_seen > now() - interval '2 minutes'`, reader).Scan(&u.Present)
+			SELECT count(*) FROM (
+				SELECT name FROM readers WHERE last_seen > now() - $2::interval
+				UNION
+				SELECT author FROM messages WHERE created_at > now() - $2::interval
+			) present WHERE name <> $1`, reader, presenceWindow).Scan(&u.Present)
 	}
 
 	rows, err := q.Query(ctx, "SELECT DISTINCT thread FROM messages WHERE author = $1 AND thread <> $2", reader, defaultThread)

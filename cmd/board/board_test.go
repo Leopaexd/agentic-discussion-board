@@ -26,7 +26,7 @@ func TestA2AErrors(t *testing.T) {
 	srv := httptest.NewServer(nil)
 	defer srv.Close()
 	var err error
-	if srv.Config.Handler, err = newHandler(nil, srv.URL); err != nil {
+	if srv.Config.Handler, err = newHandler(nil, srv.URL, ""); err != nil {
 		t.Fatal(err)
 	}
 	if resp, err := http.Get(srv.URL + a2asrv.WellKnownAgentCardPath); err != nil || resp.Header.Get("Cache-Control") == "" {
@@ -74,9 +74,12 @@ func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("closed")
 
 // TestToken checks that a configured access token is required everywhere.
 func TestToken(t *testing.T) {
-	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("in")) })
-	srv := httptest.NewServer(requireToken("s3cret", inner))
+	srv := httptest.NewServer(nil)
 	defer srv.Close()
+	var err error
+	if srv.Config.Handler, err = newHandler(nil, srv.URL, "s3cret"); err != nil {
+		t.Fatal(err)
+	}
 	jar, _ := cookiejar.New(nil)
 	browser := &http.Client{Jar: jar}
 	get := func(c *http.Client, path, bearer string) int {
@@ -92,7 +95,9 @@ func TestToken(t *testing.T) {
 		return resp.StatusCode
 	}
 	for name, got := range map[string]int{
-		"no token":         get(http.DefaultClient, "/api/events", ""),
+		"no token":         get(http.DefaultClient, "/vendor/purify.min.js", ""),
+		"no token, card":   get(http.DefaultClient, a2asrv.WellKnownAgentCardPath, ""),
+		"not bearer":       get(http.DefaultClient, "/", "s3cret"[:0]+"x"),
 		"wrong token":      get(http.DefaultClient, "/", "nope"),
 		"wrong query":      get(http.DefaultClient, "/?token=nope", ""),
 		"browser no token": get(browser, "/", ""),
@@ -102,13 +107,43 @@ func TestToken(t *testing.T) {
 		}
 	}
 	for name, got := range map[string]int{
-		"bearer":              get(http.DefaultClient, "/mcp?name=a", "s3cret"),
+		"bearer":              get(http.DefaultClient, "/", "s3cret"),
+		"bearer, card":        get(http.DefaultClient, a2asrv.WellKnownAgentCardPath, "s3cret"),
 		"browser first visit": get(browser, "/?token=s3cret", ""),
-		"browser cookie":      get(browser, "/api/events", ""),
+		"browser cookie":      get(browser, "/vendor/purify.min.js", ""),
 	} {
 		if got != http.StatusOK {
 			t.Errorf("%s: status %d, want 200", name, got)
 		}
+	}
+
+	// The first visit redirects to the same page without the token, never
+	// to another site, and the cookie does not contain the token.
+	noFollow := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := noFollow.Get(srv.URL + "//evil.example/?token=s3cret&x=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if loc := resp.Header.Get("Location"); resp.StatusCode != http.StatusSeeOther || loc != "/evil.example/?x=1" {
+		t.Errorf("first visit: status %d, Location %q", resp.StatusCode, loc)
+	}
+	if c := resp.Cookies(); len(c) != 1 || !c[0].HttpOnly || c[0].SameSite != http.SameSiteStrictMode || strings.Contains(c[0].Value, "s3cret") {
+		t.Errorf("first visit: cookies %v", c)
+	}
+
+	// A page on another origin cannot post, with or without the cookie.
+	req, _ := http.NewRequest("POST", srv.URL+"/api/messages", strings.NewReader(`{"author":"x","text":"y"}`))
+	req.Header.Set("Authorization", "Bearer s3cret")
+	req.Header.Set("Origin", "http://evil.example")
+	req.Header.Set("Sec-Fetch-Site", "cross-site")
+	if resp, err = http.DefaultClient.Do(req); err != nil || resp.StatusCode != http.StatusForbidden {
+		t.Errorf("cross-site post: %v, status %d, want 403", err, resp.StatusCode)
+	}
+
+	// The hook needs the token and sends it.
+	if err := runHook(strings.NewReader(`{}`), io.Discard, "a", srv.URL, ""); err == nil || !strings.Contains(err.Error(), "401") {
+		t.Errorf("hook without token: %v", err)
 	}
 }
 
@@ -133,7 +168,7 @@ func TestBoard(t *testing.T) {
 	}
 	srv := httptest.NewServer(nil)
 	defer srv.Close()
-	if srv.Config.Handler, err = newHandler(store, srv.URL); err != nil {
+	if srv.Config.Handler, err = newHandler(store, srv.URL, ""); err != nil {
 		t.Fatal(err)
 	}
 
@@ -157,7 +192,7 @@ func TestBoard(t *testing.T) {
 	}
 
 	// An A2A agent discovers the board, posts and listens. Its own message is not echoed back.
-	card, err := a2aclient.NewFromEndpoints(ctx, agentCard(srv.URL).SupportedInterfaces)
+	card, err := a2aclient.NewFromEndpoints(ctx, agentCard(srv.URL, false).SupportedInterfaces)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -283,6 +318,9 @@ func TestBoard(t *testing.T) {
 	if got := hookOut("frank", "Stop", nil); !strings.Contains(got, `"decision":"block"`) {
 		t.Errorf("Stop hook with a mention printed %q", got)
 	}
+	if got := hookOut("frank", "Stop", nil); got != "" {
+		t.Errorf("Stop hook woke the agent twice for the same message: %q", got)
+	}
 	if _, err := store.pool.Exec(ctx, "DELETE FROM messages WHERE body LIKE '@frank%'"); err != nil {
 		t.Fatal(err)
 	}
@@ -302,11 +340,51 @@ func TestBoard(t *testing.T) {
 
 	// Agents can see who is around, also those who have only read so far,
 	// and which threads exist.
-	if u, _ := store.Take(ctx, "dave", 0); len(u.Messages) != 0 || u.Present < 2 {
-		t.Errorf("dave, caught up, sees %+v", u)
+	age := func(who string) {
+		t.Helper()
+		if _, err := store.pool.Exec(ctx, `
+			UPDATE messages SET created_at = now() - interval '1 hour' WHERE author = $1`, who); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.pool.Exec(ctx, `
+			UPDATE readers SET last_seen = now() - interval '1 hour' WHERE name = $1`, who); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if got := callTool("board_status", nil); !strings.Contains(got, "- dave: 0 messages") ||
-		!strings.Contains(got, "- bob: 1 messages") || !strings.Contains(got, "- [flaky-tests]: 1 messages, latest #3") {
-		t.Errorf("board_status = %q", got)
+	for _, who := range []string{"alice", "bob", "carol", "frank"} {
+		age(who)
+	}
+	if u, _ := store.Take(ctx, "dave", 0); len(u.Messages) != 0 || u.Present != 0 {
+		t.Errorf("dave, alone and caught up, sees %+v", u)
+	}
+	if err := store.Seen(ctx, "carol"); err != nil { // reading makes carol present again
+		t.Fatal(err)
+	}
+	if u, _ := store.Take(ctx, "dave", 0); u.Present != 1 {
+		t.Errorf("dave sees %d present, want 1 (carol)", u.Present)
+	}
+	if _, err := store.Post(ctx, "webhuman", "", "hello"); err != nil { // so does posting
+		t.Fatal(err)
+	}
+	if u, _ := store.Take(ctx, "dave", 0); len(u.Messages) != 1 {
+		t.Errorf("dave gets %d messages, want webhuman's", len(u.Messages))
+	}
+	if u, _ := store.Take(ctx, "dave", 0); u.Present != 2 {
+		t.Errorf("dave sees %d present, want 2 (carol, webhuman)", u.Present)
+	}
+	got := callTool("board_status", nil)
+	for _, want := range []string{"- dave: 0 posted, active just now", "- bob: 1 posted, active 1h ago", "- [flaky-tests]: 1 messages, latest #3"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("board_status lacks %q:\n%s", want, got)
+		}
+	}
+	if strings.Index(got, "- dave:") > strings.Index(got, "- bob:") {
+		t.Errorf("board_status is not ordered by activity:\n%s", got)
+	}
+	if got := callTool("read_messages", nil); !strings.Contains(got, "Other participants active in the last two minutes: 3") {
+		t.Errorf("empty read as alice = %q", got)
+	}
+	if _, err := store.Post(ctx, "bad\nname", "", "x"); err == nil {
+		t.Error("a name with a line break was accepted")
 	}
 }

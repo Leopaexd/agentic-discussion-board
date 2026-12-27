@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -51,20 +52,24 @@ func serve() error {
 	}
 	defer store.Close()
 
-	handler, err := newHandler(store, cmp.Or(*publicURL, "http://"+*addr))
+	if *token != strings.TrimSpace(*token) {
+		return errors.New("the access token must not start or end with white space")
+	}
+	base := cmp.Or(*publicURL, "http://"+*addr)
+	handler, err := newHandler(store, base, *token)
 	if err != nil {
 		return err
 	}
 	srv := &http.Server{
 		Addr:              *addr,
-		Handler:           requireToken(*token, handler),
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {
 		<-ctx.Done()
 		srv.Close()
 	}()
-	slog.Info("discussion board running", "url", "http://"+*addr)
+	slog.Info("discussion board running", "url", base, "listening", *addr, "token", *token != "")
 	if err := srv.ListenAndServe(); err != http.ErrServerClosed {
 		return err
 	}

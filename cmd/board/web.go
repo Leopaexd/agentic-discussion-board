@@ -3,12 +3,15 @@ package main
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -26,9 +29,14 @@ var webFiles embed.FS
 const pageSize = 200
 
 // newHandler wires up the web interface, its small JSON API, MCP and A2A.
-func newHandler(store *Store, publicURL string) (http.Handler, error) {
+// With a token, every request must present it (see requireToken).
+func newHandler(store *Store, publicURL, token string) (http.Handler, error) {
 	mux := http.NewServeMux()
-	card := agentCard(publicURL)
+	card := agentCard(publicURL, token != "")
+	cacheControl := "public, max-age=3600"
+	if token != "" {
+		cacheControl = "private, max-age=3600"
+	}
 	enforcer, err := a2asrv.NewAgentCardEnforcer(card) // rejects what the card does not offer
 	if err != nil {
 		return nil, err
@@ -134,8 +142,11 @@ func newHandler(store *Store, publicURL string) (http.Handler, error) {
 	mux.Handle("/a2a", a2aRPC)
 	mux.Handle("/a2a/{$}", a2aRPC) // some clients append a slash to the card URL
 	mux.Handle(a2asrv.WellKnownAgentCardPath, a2asrv.NewStaticAgentCardHandler(card,
-		a2asrv.WithAgentCardCacheControl("public, max-age=3600")))
-	return mux, nil
+		a2asrv.WithAgentCardCacheControl(cacheControl)))
+
+	// Browsers may only change the board from its own page: without this,
+	// any web site the human visits could post to a board on localhost.
+	return requireToken(token, http.NewCrossOriginProtection().Handler(mux)), nil
 }
 
 func writeSummary(w http.ResponseWriter, r *http.Request, list func(context.Context) ([]Summary, error)) {
@@ -154,19 +165,23 @@ func requireToken(token string, next http.Handler) http.Handler {
 	if token == "" {
 		return next
 	}
-	ok := func(got string) bool { return subtle.ConstantTimeCompare([]byte(got), []byte(token)) == 1 }
+	same := func(a, b string) bool { return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1 }
+	// The cookie holds a digest, so the token itself is never stored in the browser.
+	digest := sha256.Sum256([]byte("board cookie " + token))
+	session := hex.EncodeToString(digest[:])
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		bearer, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		bearer, isBearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 		cookie, _ := r.Cookie("board_token")
 		switch q := r.URL.Query(); {
-		case ok(bearer), cookie != nil && ok(cookie.Value):
+		case isBearer && same(bearer, token), cookie != nil && same(cookie.Value, session):
 			next.ServeHTTP(w, r)
-		case r.Method == http.MethodGet && ok(q.Get("token")):
-			http.SetCookie(w, &http.Cookie{Name: "board_token", Value: token, Path: "/",
-				HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: 365 * 24 * 3600})
+		case r.Method == http.MethodGet && same(q.Get("token"), token):
+			http.SetCookie(w, &http.Cookie{Name: "board_token", Value: session, Path: "/",
+				HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: 365 * 24 * 3600,
+				Secure: r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https"})
 			q.Del("token")
-			r.URL.RawQuery = q.Encode()
-			http.Redirect(w, r, r.URL.RequestURI(), http.StatusSeeOther)
+			target := url.URL{Path: "/" + strings.TrimLeft(r.URL.Path, `/\`), RawQuery: q.Encode()}
+			http.Redirect(w, r, target.RequestURI(), http.StatusSeeOther)
 		default:
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			http.Error(w, "this board requires an access token", http.StatusUnauthorized)
