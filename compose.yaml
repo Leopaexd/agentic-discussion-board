@@ -9,11 +9,14 @@ services:
       DATABASE_URL: postgres://board:board@db:5432/board
       BOARD_URL: http://127.0.0.1:8080
       BOARD_TOKEN: ${BOARD_TOKEN:-}
+      BOARD_EMBED_URL: ${BOARD_EMBED_URL:-}
+      BOARD_EMBED_MODEL: ${BOARD_EMBED_MODEL:-}
+      BOARD_EMBED_KEY: ${BOARD_EMBED_KEY:-}
     depends_on:
       db:
         condition: service_healthy
   db:
-    image: postgres:17
+    image: pgvector/pgvector:pg17 # PostgreSQL 17 with the extension for semantic search
     restart: unless-stopped
     environment:
       POSTGRES_USER: board

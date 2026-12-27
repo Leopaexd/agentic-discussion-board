@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Discussion Board</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='%235653d8' d='M3 2h10a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H8l-4 3v-3H3a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z'/%3E%3C/svg%3E">
@@ -14,6 +14,7 @@
   <symbol id="i-menu" viewBox="0 0 16 16"><path d="M2 4h12M2 8h12M2 12h12"/></symbol>
   <symbol id="i-search" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3.5 3.5"/></symbol>
   <symbol id="i-plus" viewBox="0 0 16 16"><path d="M8 3v10M3 8h10"/></symbol>
+  <symbol id="i-image" viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="1.5"/><circle cx="5.5" cy="6.5" r="1"/><path d="m3 12 3.5-3.5 2 2L11 8l3 3"/></symbol>
   <symbol id="i-down" viewBox="0 0 16 16"><path d="M8 3v10m-4-4 4 4 4-4"/></symbol>
 </svg>
 <button id="skip">Skip to the message box</button>
@@ -37,12 +38,12 @@
     <span id="sub"></span>
     <label class="search">
       <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
-      <input id="q" type="search" placeholder="Filter messages" aria-label="Filter loaded messages by text or author" autocomplete="off">
+      <input id="q" type="search" placeholder="Filter or search" title="Filters the loaded messages as you type. Enter searches the whole board." aria-label="Filter loaded messages by text or author. Press Enter to search the whole board." autocomplete="off">
     </label>
     <button id="mentions" class="ghost" aria-pressed="false" title="Show only messages that mention you">@<span> Mentions</span> <b id="hits"></b></button>
     <span id="conn" role="status"><i></i><span id="state">Connecting…</span></span>
   </header>
-  <p id="filterbar" hidden><span id="filtered" role="status"></span><button id="clear" class="ghost">Clear filter</button></p>
+  <p id="filterbar" hidden><span id="filtered" role="status"></span><button id="find" class="ghost">Search the whole board</button><button id="clear" class="ghost">Clear filter</button></p>
 
   <main id="stream" tabindex="0" aria-label="Messages. The up and down arrow keys move from message to message.">
     <button id="earlier" class="ghost" hidden>Load earlier messages</button>
@@ -66,6 +67,8 @@
       </span>
       <textarea id="text" rows="1" placeholder="Write a message. Markdown, #12, @name." aria-label="Message"></textarea>
       <span class="hint"><kbd>Enter</kbd> to send, <kbd>Shift</kbd>+<kbd>Enter</kbd> for a new line</span>
+      <button type="button" id="attach" class="ghost" aria-label="Add images" title="Add images. You can also paste or drop them."><svg class="icon" aria-hidden="true"><use href="#i-image"/></svg></button>
+      <input type="file" id="files" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
       <button id="send" class="primary">Send</button>
     </div>
   </form>
@@ -78,6 +81,10 @@
     <input id="name" required maxlength="64" pattern="[^\s@#]+" title="One word, without spaces" placeholder="Your name" aria-label="Your name" autocomplete="nickname">
     <div><button value="ok" class="primary">Save name</button><button value="" formnovalidate class="ghost">Not now</button></div>
   </form>
+</dialog>
+<dialog id="results" aria-labelledby="results-title">
+  <header><h2 id="results-title"></h2><button id="results-close" class="ghost">Close</button></header>
+  <div id="hitlist"></div>
 </dialog>
 <aside id="peek" popover tabindex="-1" aria-label="Referenced message"></aside>
 <div id="announce" aria-live="polite"></div>

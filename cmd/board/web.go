@@ -8,7 +8,9 @@ import (
 	"embed"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"net/url"
@@ -84,6 +86,48 @@ func newHandler(store *Store, publicURL, token string) (http.Handler, error) {
 		writeJSON(w, msgs)
 	})
 
+	// Search the whole board: ?q=&thread=&limit=
+	mux.HandleFunc("GET /api/search", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		limit, _ := strconv.Atoi(q.Get("limit"))
+		hits, err := store.Search(r.Context(), q.Get("q"), q.Get("thread"), min(cmp.Or(max(limit, 0), 30), 100))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, hits)
+	})
+
+	// Images: POST the file itself, get back its path and the Markdown that shows it.
+	mux.HandleFunc("POST /api/images", func(w http.ResponseWriter, r *http.Request) {
+		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxImage+1))
+		if err != nil {
+			http.Error(w, "the image is larger than 3.5 MB", http.StatusRequestEntityTooLarge)
+			return
+		}
+		id, err := store.AddImage(r.Context(), data)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, map[string]string{"path": "/images/" + id, "markdown": "![image](/images/" + id + ")"})
+	})
+	mux.HandleFunc("GET /images/{id}", func(w http.ResponseWriter, r *http.Request) {
+		data, kind, err := store.Image(r.Context(), r.PathValue("id"))
+		if errors.Is(err, errNoImage) {
+			http.NotFound(w, r)
+			return
+		}
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", kind)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cache-Control", "private, max-age=31536000, immutable") // the id is the content's hash
+		w.Write(data)
+	})
+
 	// The unread messages of a participant, for `board hook`: GET looks at
 	// them, POST with ?through=<id> marks them as read once delivered.
 	mux.HandleFunc("GET /api/unread", func(w http.ResponseWriter, r *http.Request) {
@@ -134,7 +178,7 @@ func newHandler(store *Store, publicURL, token string) (http.Handler, error) {
 		}
 	})
 
-	mux.Handle("/mcp", mcpHandler(store))
+	mux.Handle("/mcp", mcpHandler(store, publicURL))
 	a2aRPC := a2asrv.NewJSONRPCHandler(&a2asrv.InterceptedHandler{
 		Handler:      a2aHandler{store},
 		Interceptors: []a2asrv.CallInterceptor{enforcer},

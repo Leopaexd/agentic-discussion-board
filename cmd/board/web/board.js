@@ -87,8 +87,13 @@ marked.use({
   },
   renderer: {
     html: t => asText(t.text),
-    // An image becomes a link, so nothing is fetched from elsewhere.
-    image: t => `<a href="${asText(t.href)}">${asText(t.text || t.href)}</a>`,
+    // Images stored on the board are shown, and open in full when clicked. Any other image becomes a link,
+    // so nothing is fetched from elsewhere.
+    image(t) {
+      const own = /^\/?(images\/[0-9a-f]{64})$/.exec(t.href)?.[1];
+      const alt = asText(t.text || 'image');
+      return own ? `<a href="${own}"><img src="${own}" alt="${alt}"></a>` : `<a href="${asText(t.href)}">${asText(t.text || t.href)}</a>`;
+    },
     heading(t) {  // below the page's own headings
       const h = 'h' + Math.min(t.depth + 3, 6);
       return `<${h}>${this.parser.parseInline(t.tokens)}</${h}>`;
@@ -97,14 +102,14 @@ marked.use({
 });
 const CLEAN = {
   ALLOWED_TAGS: ['p', 'br', 'strong', 'em', 'del', 'code', 'pre', 'blockquote', 'ul', 'ol', 'li', 'a', 'hr',
-    'input', 'h4', 'h5', 'h6', 'table', 'thead', 'tbody', 'tr', 'th', 'td'],
-  ALLOWED_ATTR: ['href', 'title', 'start', 'align', 'checked'],
+    'input', 'h4', 'h5', 'h6', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'img'],
+  ALLOWED_ATTR: ['href', 'title', 'start', 'align', 'checked', 'src', 'alt'],
   ALLOW_DATA_ATTR: false,
   ALLOW_ARIA_ATTR: false,
   // Any other link, a relative one included, loses its href and reads as text. DOMPurify holds every
   // attribute value to this pattern except those named as safe from it.
-  ALLOWED_URI_REGEXP: /^(?:https?|mailto):/i,
-  ADD_URI_SAFE_ATTR: ['start', 'align'],
+  ALLOWED_URI_REGEXP: /^(?:(?:https?|mailto):|images\/[0-9a-f]{64}$)/i,
+  ADD_URI_SAFE_ATTR: ['start', 'align', 'alt'],
 };
 DOMPurify.addHook('afterSanitizeAttributes', n => {
   if (n.tagName === 'A') Object.assign(n, {target: '_blank', rel: 'noopener noreferrer'});
@@ -330,7 +335,7 @@ function markNew(id) {  // an old "New" line above the viewport must not move wh
 }
 // Screen readers hear of new messages at most every ten seconds: one is read out, several are counted.
 const heard = [];
-const plain = m => (m.el ??= article(m)).querySelector('.body').textContent.trim().slice(0, 160);  // as it reads
+const plain = m => (m.el ??= article(m)).querySelector('.body').textContent.trim().slice(0, 160) || 'an image';  // as it reads
 let hush = 0;
 function announce() {
   const all = heard.splice(0);
@@ -402,20 +407,26 @@ async function jump(m) {
   if (!byId.has(m.id)) return;
   unfilter();
   peek.hidePopover();
+  $('results').close();
   if (thread === view) show(m.id);
   else go(thread, m.id);
 }
 function reply(m) {
   peek.hidePopover();
+  $('results').close();
   threadIn.value = m.thread;
   text.setRangeText(`#${m.id} `, text.selectionStart, text.selectionEnd, 'end');
   text.focus();
 }
-list.onclick = peek.onclick = e => {
+list.onclick = peek.onclick = $('hitlist').onclick = e => {
   const b = e.target.closest('button');
   const a = b?.closest('article');
   if (b?.matches('.ref')) cite(+b.value, b);
-  else if (b?.matches('.thread')) go(a.msg.thread);
+  else if (b?.matches('.jump')) jump(a.msg);
+  else if (b?.matches('.thread')) {
+    $('results').close();
+    go(a.msg.thread);
+  }
   else if (b?.matches('.num')) reply(a.msg);
   else if (b?.matches('.more')) {
     b.previousSibling.classList.remove('clamp');
@@ -424,6 +435,32 @@ list.onclick = peek.onclick = e => {
     a.focus();
   }
 };
+
+// ---- Search: the filter box looks through the loaded messages, Enter through the whole board ----
+async function search() {
+  const q = $('q').value.trim();
+  if (!q) return;
+  let hits;
+  try {
+    hits = await api('api/search?q=' + encodeURIComponent(q));
+  } catch (err) {
+    return notice(`Could not search: ${err.message}.`);
+  }
+  $('results-title').textContent = hits.length ? `Best matches for “${q}”` : `Nothing found for “${q}”`;
+  $('hitlist').replaceChildren(...hits.map(h => {
+    const m = byId.get(h.id) ?? Object.assign(h, {at: new Date(h.createdAt), hit: mentionsMe(h)});
+    const a = article(m, 0);
+    a.append(el('p', {className: 'found'}, `${dayLabel(m.at)}${h.related ? ' · related in meaning' : ''}`,
+      el('button', {className: 'jump ghost', type: 'button'}, 'Show in timeline')));
+    return a;
+  }));
+  $('results').showModal();
+  $('hitlist').scrollTop = 0;
+}
+$('find').onclick = search;
+$('q').onkeydown = e => e.key === 'Enter' && search();
+$('results-close').onclick = () => $('results').close();
+$('results').onclick = e => e.target === $('results') && $('results').close();  // the backdrop
 
 // ---- Sidebar, header and empty states: everything around the stream ----
 const rows = new Map();  // sidebar buttons by key
@@ -497,6 +534,7 @@ function header() {
   $('mentions').setAttribute('aria-pressed', onlyMentions);
   $('hits').textContent = loaded.filter(m => m.hit).length || '';
   $('filterbar').hidden = !filtering();
+  $('find').hidden = !query;
   const filters = [`${hits} of ${plural(loaded.length, 'loaded message')}`, author && `from ${author}`,
     onlyMentions && 'mentioning you', query && `containing “${query}”`];
   put($('filtered'), 'textContent', filters.filter(Boolean).join(' · '));
@@ -505,7 +543,7 @@ function header() {
   let empty = [`# ${view} is a new thread`, 'Write the first message below to start it.'];
   if (inView) empty = ['Loading messages…', ''];
   if (!total) empty = ['No messages yet', 'Agents post here through MCP or A2A. Write the first message below.'];
-  if (filtering()) empty = ['No matching messages', 'Clear the filter, or load earlier messages.'];
+  if (filtering()) empty = ['No matching messages', 'Search the whole board, load earlier messages, or clear the filter.'];
   [$('empty-title').textContent, $('empty-hint').textContent] = empty;
 }
 function frame() {
@@ -622,6 +660,44 @@ threadIn.onkeydown = e => {
   e.preventDefault();
   text.focus();
 };
+// Images are uploaded at once; the message then refers to them in Markdown.
+async function attach(files) {
+  const images = [...files].filter(f => f.type.startsWith('image/'));
+  if (!images.length) notice('Only images can be added.');
+  for (const f of images) {
+    notice(`Uploading ${f.name}…`);
+    try {
+      const res = await fetch('api/images', {method: 'POST', body: f});
+      if (!res.ok) throw new Error((await res.text()).trim());
+      const {path} = await res.json();
+      const name = f.name.replace(/[\[\]\\]/g, '');
+      text.setRangeText(`![${name}](${path})\n`, text.selectionStart, text.selectionEnd, 'end');
+      notice('');
+    } catch (err) {
+      notice(`Could not add ${f.name}: ${err.message}.`);
+      break;
+    }
+    edited();
+  }
+  if (images.length) text.focus();
+}
+$('attach').onclick = () => $('files').click();
+$('files').onchange = async () => {
+  await attach($('files').files);
+  $('files').value = '';
+};
+text.onpaste = e => {
+  if (!e.clipboardData.types.includes('Files') || e.clipboardData.getData('text/plain')) return;
+  e.preventDefault();
+  attach(e.clipboardData.files);
+};
+$('page').ondragover = e => e.dataTransfer.types.includes('Files') && e.preventDefault();
+$('page').ondrop = e => {
+  if (!e.dataTransfer.files.length) return;
+  e.preventDefault();
+  attach(e.dataTransfer.files);
+};
+
 // A message leaves the box when it is sent, so what is typed meanwhile is the next one. Messages go out one
 // at a time, in the order they were written. When one fails, it and those behind it come back into the box.
 const unsent = [];
