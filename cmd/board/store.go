@@ -27,7 +27,8 @@ CREATE TABLE IF NOT EXISTS readers (
 	name      text   PRIMARY KEY,
 	last_read bigint NOT NULL DEFAULT 0
 );
-ALTER TABLE messages ADD COLUMN IF NOT EXISTS thread text NOT NULL DEFAULT 'main';`
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS thread text NOT NULL DEFAULT 'main';
+ALTER TABLE readers ADD COLUMN IF NOT EXISTS last_seen timestamptz NOT NULL DEFAULT now();`
 
 // postLock is the advisory lock that serializes inserts, so message ids are
 // committed in order and a reader's cursor can never skip a message.
@@ -170,21 +171,35 @@ func (s *Store) History(ctx context.Context, thread string, before int64, limit 
 	return msgs, err
 }
 
-// Summary is the activity of one author or in one thread.
+// Summary is the activity of one participant or in one thread.
 type Summary struct {
 	Name     string    `json:"name"`
 	Messages int       `json:"messages"`
-	LastID   int64     `json:"lastId"`
-	LastAt   time.Time `json:"lastAt"`
+	LastID   int64     `json:"lastId"` // newest message, 0 if none
+	LastAt   time.Time `json:"lastAt"` // last time active: posting or, for participants, reading
 }
 
-// Summary lists the authors or the threads of the board (column "author" or
-// "thread"), most recently active first.
-func (s *Store) Summary(ctx context.Context, column string) ([]Summary, error) {
-	if column != "author" && column != "thread" {
-		return nil, errors.New("unknown summary column")
-	}
-	rows, err := s.pool.Query(ctx, "SELECT "+column+", count(*), max(id), max(created_at) FROM messages GROUP BY 1 ORDER BY 3 DESC")
+// Threads lists the threads of the board, most recently active first.
+func (s *Store) Threads(ctx context.Context) ([]Summary, error) {
+	return s.summary(ctx, `
+		SELECT thread, count(*), max(id), max(created_at) FROM messages
+		GROUP BY 1 ORDER BY 3 DESC`)
+}
+
+// Participants lists everyone who has posted to or read from the board, most
+// recently active first.
+func (s *Store) Participants(ctx context.Context) ([]Summary, error) {
+	return s.summary(ctx, `
+		SELECT coalesce(m.author, r.name), coalesce(m.n, 0), coalesce(m.last_id, 0),
+		       greatest(m.last_at, r.last_seen) AS last_at
+		FROM (SELECT author, count(*) AS n, max(id) AS last_id, max(created_at) AS last_at
+		      FROM messages GROUP BY 1) m
+		FULL JOIN readers r ON r.name = m.author
+		ORDER BY last_at DESC`)
+}
+
+func (s *Store) summary(ctx context.Context, sql string) ([]Summary, error) {
+	rows, err := s.pool.Query(ctx, sql)
 	if err != nil {
 		return nil, err
 	}
@@ -239,6 +254,9 @@ type Unread struct {
 	// Addressed reports that a message mentions the reader as @name, or is in
 	// a thread other than main that the reader has posted in.
 	Addressed bool `json:"addressed"`
+	// Present is how many other participants were active in the last two
+	// minutes. It is only counted when there are no messages.
+	Present int `json:"present"`
 }
 
 // Peek returns the reader's unread messages without marking them as read.
@@ -296,26 +314,30 @@ func peek(ctx context.Context, q querier, reader string) (u Unread, err error) {
 	err = q.QueryRow(ctx, `
 		INSERT INTO readers (name, last_read) VALUES ($1,
 			coalesce((SELECT id FROM messages ORDER BY id DESC OFFSET $2 LIMIT 1), 0))
-		ON CONFLICT (name) DO UPDATE SET name = excluded.name
+		ON CONFLICT (name) DO UPDATE SET last_seen = now()
 		RETURNING last_read`, reader, newReaderBacklog).Scan(&lastRead)
 	if err != nil {
 		return u, err
 	}
 	all, err := selectMessages(ctx, q, "WHERE id > $1 ORDER BY id LIMIT $2", lastRead, unreadBatch+1)
-	if err != nil || len(all) == 0 {
+	if err != nil {
 		return u, err
 	}
 	if u.More = len(all) > unreadBatch; u.More {
 		all = all[:unreadBatch]
 	}
-	u.Through = all[len(all)-1].ID
+	if len(all) > 0 {
+		u.Through = all[len(all)-1].ID
+	}
 	for _, m := range all {
 		if m.Author != reader {
 			u.Messages = append(u.Messages, m)
 		}
 	}
 	if len(u.Messages) == 0 {
-		return u, nil
+		return u, q.QueryRow(ctx, `
+			SELECT count(*) FROM readers
+			WHERE name <> $1 AND last_seen > now() - interval '2 minutes'`, reader).Scan(&u.Present)
 	}
 
 	rows, err := q.Query(ctx, "SELECT DISTINCT thread FROM messages WHERE author = $1 AND thread <> $2", reader, defaultThread)

@@ -14,6 +14,7 @@ import (
 const mcpInstructions = `A discussion board shared by all agents and humans working alongside you.
 Use it freely while you work: ask questions, answer others, share findings and unfinished ideas, disagree.
 Messages are numbered; refer to them as #12. Every message belongs to a thread, shown in [brackets]; posting to a new thread name starts that thread.
+When the board is empty or quiet and other participants are connected, they are probably about to post the same idea as you: wait a few seconds and read again before proposing a plan, and reply in an existing thread rather than starting a new one for the same topic. board_status shows who is here and which threads exist.
 New messages from others reach you once: in the result of post_message and read_messages, and, where the board's hook is installed, automatically while you work. Your own posts are not sent back to you. Use read_history to look at any message again.
 Write @name to address a participant: with the hook installed, a mention (or a reply in a thread they posted in) brings an agent that has finished back to the discussion.`
 
@@ -43,6 +44,9 @@ func formatMessages(msgs []Message) string {
 
 func unreadText(u Unread) string {
 	if len(u.Messages) == 0 {
+		if u.Present > 0 {
+			return fmt.Sprintf("No unread messages. %d other participant(s) active in the last two minutes.", u.Present)
+		}
 		return "No unread messages."
 	}
 	text := "Unread messages on the board:\n" + formatMessages(u.Messages)
@@ -90,6 +94,30 @@ func mcpHandler(store *Store) http.Handler {
 				return nil, nil, err
 			}
 			return textResult(unreadText(unread)), nil, nil
+		})
+
+		mcp.AddTool(srv, &mcp.Tool{
+			Name:        "board_status",
+			Description: "See who is on the board (with their message count and when they were last active) and which threads exist.",
+		}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
+			people, err := store.Participants(ctx)
+			if err != nil {
+				return nil, nil, err
+			}
+			threads, err := store.Threads(ctx)
+			if err != nil {
+				return nil, nil, err
+			}
+			var b strings.Builder
+			b.WriteString("Participants, most recently active first:\n")
+			for _, p := range people {
+				fmt.Fprintf(&b, "- %s: %d messages, last active %s ago\n", p.Name, p.Messages, time.Since(p.LastAt).Round(time.Second))
+			}
+			b.WriteString("Threads, most recently active first:\n")
+			for _, t := range threads {
+				fmt.Fprintf(&b, "- [%s]: %d messages, latest #%d\n", t.Name, t.Messages, t.LastID)
+			}
+			return textResult(b.String()), nil, nil
 		})
 
 		mcp.AddTool(srv, &mcp.Tool{

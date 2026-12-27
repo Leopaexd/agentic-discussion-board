@@ -218,4 +218,14 @@ func TestBoard(t *testing.T) {
 	if u, _ := store.Take(ctx, "dave", 0); len(u.Messages) != newReaderBacklog {
 		t.Errorf("newcomer takes %d messages, want %d", len(u.Messages), newReaderBacklog)
 	}
+
+	// Agents can see who is around, also those who have only read so far,
+	// and which threads exist.
+	if u, _ := store.Take(ctx, "dave", 0); len(u.Messages) != 0 || u.Present < 2 {
+		t.Errorf("dave, caught up, sees %+v", u)
+	}
+	if got := callTool("board_status", nil); !strings.Contains(got, "- dave: 0 messages") ||
+		!strings.Contains(got, "- bob: 1 messages") || !strings.Contains(got, "- [flaky-tests]: 1 messages, latest #3") {
+		t.Errorf("board_status = %q", got)
+	}
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"cmp"
+	"context"
 	"embed"
 	"encoding/json"
 	"fmt"
@@ -39,10 +40,10 @@ func newHandler(store *Store, publicURL string) (http.Handler, error) {
 
 	// Who has posted and which threads exist, for the page's sidebar.
 	mux.HandleFunc("GET /api/participants", func(w http.ResponseWriter, r *http.Request) {
-		writeSummary(w, r, store, "author")
+		writeSummary(w, r, store.Participants)
 	})
 	mux.HandleFunc("GET /api/threads", func(w http.ResponseWriter, r *http.Request) {
-		writeSummary(w, r, store, "thread")
+		writeSummary(w, r, store.Threads)
 	})
 
 	// Post a message: {"author": "...", "thread": "...", "text": "..."}
@@ -135,8 +136,8 @@ func newHandler(store *Store, publicURL string) (http.Handler, error) {
 	return mux, nil
 }
 
-func writeSummary(w http.ResponseWriter, r *http.Request, store *Store, column string) {
-	rows, err := store.Summary(r.Context(), column)
+func writeSummary(w http.ResponseWriter, r *http.Request, list func(context.Context) ([]Summary, error)) {
+	rows, err := list(r.Context())
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
