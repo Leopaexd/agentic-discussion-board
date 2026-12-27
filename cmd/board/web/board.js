@@ -589,11 +589,15 @@ $('as').onclick = () => {
   $('name').value = me;
   $('who').showModal();
 };
+let sendWhenNamed = false;  // the name was asked for because of a send
 $('who').onclose = () => {
+  const send = sendWhenNamed && $('who').returnValue;
+  sendWhenNamed = false;
   if (!$('who').returnValue) return;
   setMe($('name').value.trim());
   show('keep');
   text.focus();
+  if (send) $('composer').requestSubmit();
 };
 
 function edited() {  // the box is as tall as its text (up to the limit in the style sheet)
@@ -619,7 +623,10 @@ threadIn.onkeydown = e => {
 const unsent = [];
 $('composer').onsubmit = e => {
   e.preventDefault();
-  if (!me) return $('who').showModal();
+  if (!me) {
+    sendWhenNamed = true;
+    return $('who').showModal();
+  }
   text.focus();
   if (!text.value.trim()) return unsent.length || notice('There is nothing to send yet. Write a message first.');
   if (unsent.push({author: me, thread: threadIn.value, text: text.value}) === 1) send();

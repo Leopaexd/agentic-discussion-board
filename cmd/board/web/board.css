@@ -162,8 +162,7 @@ h1, #sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .more { grid-column: 2; justify-self: start; margin-left: -8px; font-size: 13px; color: var(--accent); }
 .body > * { margin: 0 0 6px; }
 .body :is(h4, h5, h6) { margin-top: 14px; font-size: 1em; font-weight: 650; }
-.body h4 { font-size: 1.2em; }
-.body h5 { font-size: 1.08em; }
+.body h4 { font-size: 1.1em; }
 .body > :first-child { margin-top: 0; }
 .body > :last-child { margin-bottom: 0; }
 .body :is(ul, ol) { padding-inline-start: 1.5em; list-style: revert; }
