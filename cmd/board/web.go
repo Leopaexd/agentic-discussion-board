@@ -3,12 +3,14 @@ package main
 import (
 	"cmp"
 	"context"
+	"crypto/subtle"
 	"embed"
 	"encoding/json"
 	"fmt"
 	"io/fs"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
@@ -143,6 +145,33 @@ func writeSummary(w http.ResponseWriter, r *http.Request, list func(context.Cont
 		return
 	}
 	writeJSON(w, rows)
+}
+
+// requireToken protects the whole board with one shared access token, when
+// one is configured. Programs send "Authorization: Bearer <token>". A browser
+// opens any page once with ?token=<token> and is remembered by a cookie.
+func requireToken(token string, next http.Handler) http.Handler {
+	if token == "" {
+		return next
+	}
+	ok := func(got string) bool { return subtle.ConstantTimeCompare([]byte(got), []byte(token)) == 1 }
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bearer, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		cookie, _ := r.Cookie("board_token")
+		switch q := r.URL.Query(); {
+		case ok(bearer), cookie != nil && ok(cookie.Value):
+			next.ServeHTTP(w, r)
+		case r.Method == http.MethodGet && ok(q.Get("token")):
+			http.SetCookie(w, &http.Cookie{Name: "board_token", Value: token, Path: "/",
+				HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: 365 * 24 * 3600})
+			q.Del("token")
+			r.URL.RawQuery = q.Encode()
+			http.Redirect(w, r, r.URL.RequestURI(), http.StatusSeeOther)
+		default:
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			http.Error(w, "this board requires an access token", http.StatusUnauthorized)
+		}
+	})
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

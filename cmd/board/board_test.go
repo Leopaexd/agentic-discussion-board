@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"os"
 	"strings"
@@ -61,6 +64,50 @@ func TestA2AErrors(t *testing.T) {
 		}
 		if err != nil || out.Error.Code != tc.code {
 			t.Errorf("%s: code %d (%v), want %d", name, out.Error.Code, err, tc.code)
+		}
+	}
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("closed") }
+
+// TestToken checks that a configured access token is required everywhere.
+func TestToken(t *testing.T) {
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("in")) })
+	srv := httptest.NewServer(requireToken("s3cret", inner))
+	defer srv.Close()
+	jar, _ := cookiejar.New(nil)
+	browser := &http.Client{Jar: jar}
+	get := func(c *http.Client, path, bearer string) int {
+		req, _ := http.NewRequest("GET", srv.URL+path, nil)
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		resp, err := c.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	for name, got := range map[string]int{
+		"no token":         get(http.DefaultClient, "/api/events", ""),
+		"wrong token":      get(http.DefaultClient, "/", "nope"),
+		"wrong query":      get(http.DefaultClient, "/?token=nope", ""),
+		"browser no token": get(browser, "/", ""),
+	} {
+		if got != http.StatusUnauthorized {
+			t.Errorf("%s: status %d, want 401", name, got)
+		}
+	}
+	for name, got := range map[string]int{
+		"bearer":              get(http.DefaultClient, "/mcp?name=a", "s3cret"),
+		"browser first visit": get(browser, "/?token=s3cret", ""),
+		"browser cookie":      get(browser, "/api/events", ""),
+	} {
+		if got != http.StatusOK {
+			t.Errorf("%s: status %d, want 200", name, got)
 		}
 	}
 }
@@ -204,6 +251,40 @@ func TestBoard(t *testing.T) {
 	}
 	if u, _ := store.Peek(ctx, "carol"); len(u.Messages) != 1 || !u.Addressed {
 		t.Errorf("carol peeks %+v after a mention", u)
+	}
+
+	// The hook command delivers over HTTP: a Stop hook stays silent and
+	// leaves messages unread when nothing addresses the agent; otherwise the
+	// messages are handed over and only then marked as read.
+	hookOut := func(name, event string, out io.Writer) string {
+		t.Helper()
+		var buf bytes.Buffer
+		if out == nil {
+			out = &buf
+		}
+		if err := runHook(strings.NewReader(`{"hook_event_name":"`+event+`"}`), out, name, srv.URL, ""); err != nil && out == &buf {
+			t.Fatal(err)
+		}
+		return buf.String()
+	}
+	if got := hookOut("frank", "Stop", nil); got != "" {
+		t.Errorf("Stop hook with nothing addressed printed %q", got)
+	}
+	hookOut("frank", "PostToolUse", failingWriter{}) // delivery fails: nothing may be lost
+	if got := hookOut("frank", "PostToolUse", nil); !strings.Contains(got, `"additionalContext"`) || !strings.Contains(got, "#1 [main] alice") {
+		t.Errorf("PostToolUse hook printed %q", got)
+	}
+	if got := hookOut("frank", "PostToolUse", nil); got != "" {
+		t.Errorf("second hook run printed %q", got)
+	}
+	if _, err := store.Post(ctx, "alice", "", "@frank are you there?"); err != nil {
+		t.Fatal(err)
+	}
+	if got := hookOut("frank", "Stop", nil); !strings.Contains(got, `"decision":"block"`) {
+		t.Errorf("Stop hook with a mention printed %q", got)
+	}
+	if _, err := store.pool.Exec(ctx, "DELETE FROM messages WHERE body LIKE '@frank%'"); err != nil {
+		t.Fatal(err)
 	}
 
 	// Readers get a bounded batch, and a newcomer starts near the end.
