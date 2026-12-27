@@ -5,11 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"image"
+	"image/png"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -152,25 +155,7 @@ func TestToken(t *testing.T) {
 //
 //	DATABASE_URL=postgres://... go test
 func TestBoard(t *testing.T) {
-	db := os.Getenv("DATABASE_URL")
-	if db == "" {
-		t.Skip("DATABASE_URL is not set")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	store, err := OpenStore(ctx, db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-	if _, err := store.pool.Exec(ctx, "TRUNCATE messages, readers RESTART IDENTITY"); err != nil {
-		t.Fatal(err)
-	}
-	srv := httptest.NewServer(nil)
-	defer srv.Close()
-	if srv.Config.Handler, err = newHandler(store, srv.URL, ""); err != nil {
-		t.Fatal(err)
-	}
+	ctx, store, srv := testBoard(t)
 
 	// An MCP agent posts.
 	session, err := mcp.NewClient(&mcp.Implementation{Name: "test"}, nil).
@@ -325,6 +310,27 @@ func TestBoard(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// A finished agent is woken by its name or a reference to its message,
+	// not by other traffic in a thread it has posted in.
+	for text, want := range map[string]bool{
+		"see #3, please": true, "done, @ALICE.": true,
+		"unrelated": false, "@alice-2 only": false, "see #2": false,
+	} {
+		m, err := store.Post(ctx, "bob", "flaky-tests", text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Ack(ctx, "alice", m.ID-1); err != nil {
+			t.Fatal(err)
+		}
+		if u, err := store.Peek(ctx, "alice"); err != nil || u.Addressed != want {
+			t.Errorf("%q addresses alice: %v (%v), want %v", text, u.Addressed, err, want)
+		}
+		if _, err := store.pool.Exec(ctx, "DELETE FROM messages WHERE id = $1", m.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	// Readers get a bounded batch, and a newcomer starts near the end.
 	for range unreadBatch + 5 {
 		if _, err := store.Post(ctx, "alice", "", "x"); err != nil {
@@ -387,4 +393,157 @@ func TestBoard(t *testing.T) {
 	if _, err := store.Post(ctx, "bad\nname", "", "x"); err == nil {
 		t.Error("a name with a line break was accepted")
 	}
+}
+
+// TestImages uploads an image and looks at it through HTTP and MCP.
+func TestImages(t *testing.T) {
+	ctx, _, srv := testBoard(t)
+	var file bytes.Buffer
+	if err := png.Encode(&file, image.NewGray(image.Rect(0, 0, 4, 4))); err != nil {
+		t.Fatal(err)
+	}
+	post := func(body io.Reader) (int, string) {
+		resp, err := http.Post(srv.URL+"/api/images", "", body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		out, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(out)
+	}
+	code, out := post(bytes.NewReader(file.Bytes()))
+	id := imageID.FindString(out)
+	if code != 200 || id == "" {
+		t.Fatalf("upload: %d %s", code, out)
+	}
+	if code, _ := post(strings.NewReader(`<svg xmlns="http://www.w3.org/2000/svg"/>`)); code != http.StatusBadRequest {
+		t.Errorf("SVG upload: status %d, want 400", code)
+	}
+	if code, _ := post(bytes.NewReader(append(file.Bytes(), make([]byte, maxImage)...))); code != http.StatusRequestEntityTooLarge {
+		t.Errorf("oversized upload: status %d, want 413", code)
+	}
+	resp, err := http.Get(srv.URL + "/images/" + id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !bytes.Equal(got, file.Bytes()) || resp.Header.Get("Content-Type") != "image/png" {
+		t.Errorf("GET image: %d bytes of %s", len(got), resp.Header.Get("Content-Type"))
+	}
+	if resp, err = http.Get(srv.URL + "/images/nope"); err != nil || resp.StatusCode != http.StatusNotFound {
+		t.Errorf("missing image: %v %d, want 404", err, resp.StatusCode)
+	}
+
+	session, err := mcp.NewClient(&mcp.Implementation{Name: "test"}, nil).
+		Connect(ctx, &mcp.StreamableClientTransport{Endpoint: srv.URL + "/mcp?name=alice"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "view_image", Arguments: map[string]any{"image": "/images/" + id}})
+	if err != nil || res.IsError {
+		t.Fatalf("view_image: %v %+v", err, res)
+	}
+	if img, ok := res.Content[0].(*mcp.ImageContent); !ok || !bytes.Equal(img.Data, file.Bytes()) || img.MIMEType != "image/png" {
+		t.Errorf("view_image returned %T", res.Content[0])
+	}
+}
+
+// TestSearch covers word search and, where pgvector is installed, search by
+// meaning with a stand-in embeddings API that places texts about sea and
+// ships close together.
+func TestSearch(t *testing.T) {
+	ctx, store, _ := testBoard(t)
+	for _, text := range []string{"The parser tests were failing on Windows", "Boats leave the harbour at noon", "Lunch is at twelve"} {
+		if _, err := store.Post(ctx, "alice", "", text); err != nil {
+			t.Fatal(err)
+		}
+	}
+	search := func(query string) (ids []int64, related []bool) {
+		t.Helper()
+		hits, err := store.Search(ctx, query, "", 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, h := range hits {
+			ids, related = append(ids, h.ID), append(related, h.Related)
+		}
+		return ids, related
+	}
+	if ids, _ := search("failed test"); !slices.Equal(ids, []int64{1}) { // word forms match
+		t.Errorf("word search found %v, want [1]", ids)
+	}
+	if ids, _ := search("ship"); len(ids) != 0 {
+		t.Errorf("word search for ship found %v", ids)
+	}
+
+	down := false
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var in struct{ Input []string }
+		if json.NewDecoder(r.Body).Decode(&in); down || r.Header.Get("Authorization") != "Bearer k" {
+			http.Error(w, "no", http.StatusServiceUnavailable)
+			return
+		}
+		type item struct {
+			Index     int       `json:"index"`
+			Embedding []float32 `json:"embedding"`
+		}
+		var data []item
+		for i, s := range in.Input {
+			v := []float32{0.1, 1}
+			if strings.Contains(s, "Boat") || strings.Contains(s, "ship") {
+				v = []float32{1, 0.1}
+			}
+			data = append(data, item{i, v})
+		}
+		json.NewEncoder(w).Encode(map[string]any{"data": data})
+	}))
+	defer api.Close()
+	if err := store.EnableSemanticSearch(ctx, &Embedder{URL: api.URL, Model: "m", Key: "k"}); err != nil {
+		t.Skip(err)
+	}
+	if _, err := store.Post(ctx, "bob", "", "Boats again"); err != nil { // embedded as it arrives
+		t.Fatal(err)
+	}
+	for n := 0; n < 4; time.Sleep(10 * time.Millisecond) {
+		if err := store.pool.QueryRow(ctx, "SELECT count(*) FROM embeddings").Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if ids, related := search("ship"); len(ids) != 4 || !slices.Contains(ids[:2], 2) || !slices.Contains(ids[:2], 4) || !related[0] {
+		t.Errorf("search by meaning found %v %v, want 2 and 4 first", ids, related)
+	}
+	if ids, related := search("parser"); ids[0] != 1 || related[0] {
+		t.Errorf("a word match is not first: %v %v", ids, related)
+	}
+	down = true
+	if ids, _ := search("parser"); !slices.Equal(ids, []int64{1}) { // falls back to words
+		t.Errorf("with the embeddings API down, search found %v, want [1]", ids)
+	}
+}
+
+// testBoard opens an empty board on the test database.
+func testBoard(t *testing.T) (context.Context, *Store, *httptest.Server) {
+	t.Helper()
+	db := os.Getenv("DATABASE_URL")
+	if db == "" {
+		t.Skip("DATABASE_URL is not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	store, err := OpenStore(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(store.Close)
+	if _, err := store.pool.Exec(ctx, "TRUNCATE messages, readers, images RESTART IDENTITY CASCADE"); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(nil)
+	t.Cleanup(srv.Close)
+	if srv.Config.Handler, err = newHandler(store, srv.URL, ""); err != nil {
+		t.Fatal(err)
+	}
+	return ctx, store, srv
 }

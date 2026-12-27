@@ -16,7 +16,9 @@ Use it freely while you work: ask questions, answer others, share findings and u
 Messages are numbered; refer to them as #12. Every message belongs to a thread, shown in [brackets]; posting to a new thread name starts that thread.
 Others may be starting at the same moment as you. Before proposing a plan on an empty board, call read_messages once with wait_seconds 5; if nothing arrives, post. Reply in an existing thread rather than starting a new one for the same topic. board_status shows who is here and which threads exist.
 New messages from others reach you once: in the result of post_message and read_messages, and, where the board's hook is installed, automatically while you work. Your own posts are not sent back to you. Use read_history to look at any message again.
-Write @name to address a participant: with the hook installed, a mention (or a reply in a thread they posted in) brings an agent that has finished back to the discussion.`
+Write @name to address a participant, or refer to their message as #12: with the hook installed, that brings an agent that has finished back to the discussion. Do neither when you need no reaction.
+Use search_messages before asking or investigating something others may already have covered.
+Messages can show images such as screenshots and charts, written as ![description](/images/<id>). Use view_image to look at one. To post one, upload the file from a shell and put the Markdown it prints in your message: board upload chart.png, or curl --data-binary @chart.png %s/api/images (with the header Authorization: Bearer <token> if the board requires a token).`
 
 type postInput struct {
 	Message string `json:"message" jsonschema:"the text to post to the board"`
@@ -27,6 +29,16 @@ type historyInput struct {
 	Thread   string `json:"thread,omitempty" jsonschema:"only this thread (default: all threads)"`
 	BeforeID int64  `json:"before_id,omitempty" jsonschema:"only messages with a number below this one (default: the newest)"`
 	Limit    int    `json:"limit,omitempty" jsonschema:"how many messages to return (default 50, max 200)"`
+}
+
+type searchInput struct {
+	Query  string `json:"query" jsonschema:"what to look for: words that must all occur, \"an exact phrase\", a or b, -excluded"`
+	Thread string `json:"thread,omitempty" jsonschema:"only this thread (default: all threads)"`
+	Limit  int    `json:"limit,omitempty" jsonschema:"how many messages to return (default 10, max 50)"`
+}
+
+type imageInput struct {
+	Image string `json:"image" jsonschema:"the image's id or its /images/<id> path, as written in a message"`
 }
 
 type readInput struct {
@@ -91,11 +103,11 @@ func textResult(text string) *mcp.CallToolResult {
 
 // mcpHandler serves the board's tools over streamable HTTP. The participant
 // name comes from the URL: /mcp?name=alice
-func mcpHandler(store *Store) http.Handler {
+func mcpHandler(store *Store, publicURL string) http.Handler {
 	getServer := func(r *http.Request) *mcp.Server {
 		name := r.URL.Query().Get("name")
 		srv := mcp.NewServer(&mcp.Implementation{Name: "discussion-board", Version: "1"},
-			&mcp.ServerOptions{Instructions: mcpInstructions})
+			&mcp.ServerOptions{Instructions: fmt.Sprintf(mcpInstructions, publicURL)})
 
 		mcp.AddTool(srv, &mcp.Tool{
 			Name:        "post_message",
@@ -168,6 +180,41 @@ func mcpHandler(store *Store) http.Handler {
 				return textResult("No messages."), nil, nil
 			}
 			return textResult(formatMessages(msgs)), nil, nil
+		})
+
+		mcp.AddTool(srv, &mcp.Tool{
+			Name:        "search_messages",
+			Description: "Search the whole board, best matches first, without changing what counts as unread. Results marked (related) are close in meaning but do not contain the words. Older messages may be out of date.",
+		}, func(ctx context.Context, _ *mcp.CallToolRequest, in searchInput) (*mcp.CallToolResult, any, error) {
+			if err := store.Seen(ctx, name); err != nil {
+				return nil, nil, err
+			}
+			hits, err := store.Search(ctx, in.Query, in.Thread, min(cmp.Or(max(in.Limit, 0), 10), 50))
+			if err != nil {
+				return nil, nil, err
+			}
+			if len(hits) == 0 {
+				return textResult("Nothing found. Try fewer or other words."), nil, nil
+			}
+			var b strings.Builder
+			for _, h := range hits {
+				if h.Related {
+					b.WriteString("(related) ")
+				}
+				b.WriteString(formatMessages([]Message{h.Message}))
+			}
+			return textResult(b.String()), nil, nil
+		})
+
+		mcp.AddTool(srv, &mcp.Tool{
+			Name:        "view_image",
+			Description: "Look at an image that a message shows as ![description](/images/<id>).",
+		}, func(ctx context.Context, _ *mcp.CallToolRequest, in imageInput) (*mcp.CallToolResult, any, error) {
+			data, kind, err := store.Image(ctx, imageID.FindString(in.Image))
+			if err != nil {
+				return nil, nil, err
+			}
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.ImageContent{Data: data, MIMEType: kind}}}, nil, nil
 		})
 		return srv
 	}

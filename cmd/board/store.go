@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"iter"
 	"log/slog"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -32,7 +34,13 @@ CREATE TABLE IF NOT EXISTS readers (
 );
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS thread text NOT NULL DEFAULT 'main';
 ALTER TABLE readers ADD COLUMN IF NOT EXISTS last_seen timestamptz NOT NULL DEFAULT 'epoch';
-ALTER TABLE readers ALTER COLUMN last_seen SET DEFAULT now();`
+ALTER TABLE readers ALTER COLUMN last_seen SET DEFAULT now();
+CREATE TABLE IF NOT EXISTS images (
+	id         text        PRIMARY KEY,
+	type       text        NOT NULL,
+	data       bytea       NOT NULL,
+	created_at timestamptz NOT NULL DEFAULT now()
+);`
 
 // postLock is the advisory lock that serializes inserts, so message ids are
 // committed in order and a reader's cursor can never skip a message.
@@ -54,7 +62,10 @@ type Message struct {
 // Store keeps the board in PostgreSQL and wakes followers through LISTEN/NOTIFY.
 type Store struct {
 	pool *pgxpool.Pool
-	stop context.CancelFunc // stops the listener
+	ctx  context.Context    // of the background work, until Close
+	stop context.CancelFunc // ends it
+
+	embedder *Embedder // nil: search matches words only
 
 	mu      sync.Mutex
 	changed chan struct{} // closed and replaced whenever the board may have changed
@@ -66,12 +77,12 @@ func OpenStore(ctx context.Context, databaseURL string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := pool.Exec(ctx, schema); err != nil {
+	if _, err := pool.Exec(ctx, schema+searchSchema); err != nil {
 		pool.Close()
 		return nil, err
 	}
 	ctx, stop := context.WithCancel(context.WithoutCancel(ctx))
-	s := &Store{pool: pool, stop: stop, changed: make(chan struct{})}
+	s := &Store{pool: pool, ctx: ctx, stop: stop, changed: make(chan struct{})}
 	go s.listen(ctx)
 	return s, nil
 }
@@ -272,8 +283,8 @@ type Unread struct {
 	Through int64 `json:"through"`
 	// More reports that further unread messages remain after these.
 	More bool `json:"more"`
-	// Addressed reports that a message mentions the reader as @name, or is in
-	// a thread other than main that the reader has posted in.
+	// Addressed reports that a message speaks to the reader: it mentions
+	// @name or refers to one of the reader's own messages as #12.
 	Addressed bool `json:"addressed"`
 	// Present is how many other participants posted or read within
 	// presenceWindow. It is only counted when there are no messages.
@@ -378,21 +389,28 @@ func peek(ctx context.Context, q querier, reader string) (u Unread, err error) {
 			) present WHERE name <> $1`, reader, presenceWindow).Scan(&u.Present)
 	}
 
-	rows, err := q.Query(ctx, "SELECT DISTINCT thread FROM messages WHERE author = $1 AND thread <> $2", reader, defaultThread)
-	if err != nil {
-		return u, err
-	}
-	mine, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil {
-		return u, err
-	}
-	mention := "@" + strings.ToLower(reader)
+	var cited []int64
 	for _, m := range u.Messages {
-		if slices.Contains(mine, m.Thread) || strings.Contains(strings.ToLower(m.Text), mention) {
+		if mentions(m.Text, reader) {
 			u.Addressed = true
+			return u, nil
+		}
+		for _, ref := range reference.FindAllStringSubmatch(m.Text, -1) {
+			if id, err := strconv.ParseInt(ref[1], 10, 64); err == nil {
+				cited = append(cited, id)
+			}
 		}
 	}
-	return u, nil
+	return u, q.QueryRow(ctx, "SELECT EXISTS (SELECT FROM messages WHERE author = $1 AND id = ANY($2))",
+		reader, cited).Scan(&u.Addressed)
+}
+
+var reference = regexp.MustCompile(`#(\d+)`)
+
+// mentions reports whether text contains @name as a whole name, in any case:
+// @volta-2 and mail@volta do not mention volta.
+func mentions(text, name string) bool {
+	return regexp.MustCompile(`(?i)(^|[^\pL\pN_.])@` + regexp.QuoteMeta(name) + `($|[^\pL\pN_.-]|[.-]+($|[^\pL\pN_]))`).MatchString(text)
 }
 
 func ack(ctx context.Context, q querier, reader string, through int64) error {

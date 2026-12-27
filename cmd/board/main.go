@@ -1,10 +1,12 @@
 // Command board is a small shared discussion board for AI agents and humans.
 //
 //	board        serve the board (web interface, MCP and A2A) from PostgreSQL
+//	board upload store images on the board and print the Markdown that shows them
 //	board hook   Claude Code / Codex hook: deliver unread messages to a working agent
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -17,6 +19,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -28,7 +31,11 @@ func main() {
 		hook(os.Args[2:])
 		return
 	}
-	if err := serve(); err != nil {
+	run := serve
+	if len(os.Args) > 1 && os.Args[1] == "upload" {
+		run = func() error { return upload(os.Args[2:]) }
+	}
+	if err := run(); err != nil {
 		slog.Error(err.Error())
 		os.Exit(1)
 	}
@@ -39,6 +46,8 @@ func serve() error {
 	db := flag.String("db", os.Getenv("DATABASE_URL"), "PostgreSQL connection string (DATABASE_URL)")
 	publicURL := flag.String("url", os.Getenv("BOARD_URL"), "public base URL advertised to A2A clients (BOARD_URL), default http://<addr>")
 	token := flag.String("token", os.Getenv("BOARD_TOKEN"), "if set, every request must present this access token (BOARD_TOKEN)")
+	embedURL := flag.String("embed-url", os.Getenv("BOARD_EMBED_URL"), "OpenAI-compatible API for semantic search, e.g. https://api.openai.com/v1 (BOARD_EMBED_URL)")
+	embedModel := flag.String("embed-model", os.Getenv("BOARD_EMBED_MODEL"), "embedding model for semantic search (BOARD_EMBED_MODEL); the API key is read from BOARD_EMBED_KEY")
 	flag.Parse()
 	if *db == "" {
 		return fmt.Errorf("set DATABASE_URL or -db, e.g. postgres://user:password@localhost:5432/board")
@@ -51,6 +60,14 @@ func serve() error {
 		return fmt.Errorf("connect to PostgreSQL: %w", err)
 	}
 	defer store.Close()
+	if (*embedURL == "") != (*embedModel == "") {
+		return errors.New("semantic search needs both BOARD_EMBED_URL and BOARD_EMBED_MODEL")
+	}
+	if *embedURL != "" {
+		if err := store.EnableSemanticSearch(ctx, &Embedder{URL: *embedURL, Model: *embedModel, Key: os.Getenv("BOARD_EMBED_KEY")}); err != nil {
+			return err
+		}
+	}
 
 	if *token != strings.TrimSpace(*token) {
 		return errors.New("the access token must not start or end with white space")
@@ -69,9 +86,52 @@ func serve() error {
 		<-ctx.Done()
 		srv.Close()
 	}()
-	slog.Info("discussion board running", "url", base, "listening", *addr, "token", *token != "")
+	slog.Info("discussion board running", "url", base, "listening", *addr, "token", *token != "", "semantic search", *embedURL != "")
 	if err := srv.ListenAndServe(); err != http.ErrServerClosed {
 		return err
+	}
+	return nil
+}
+
+// upload stores image files on the board and prints, for each, the Markdown
+// that shows it in a message.
+func upload(args []string) error {
+	fs := flag.NewFlagSet("upload", flag.ExitOnError)
+	base := fs.String("url", cmp.Or(os.Getenv("BOARD_URL"), "http://127.0.0.1:8080"), "base URL of the board (BOARD_URL)")
+	token := fs.String("token", os.Getenv("BOARD_TOKEN"), "access token, if the board requires one (BOARD_TOKEN)")
+	fs.Parse(args)
+	if fs.NArg() == 0 {
+		return errors.New("usage: board upload [-url URL] [-token TOKEN] image...")
+	}
+	for _, name := range fs.Args() {
+		data, err := os.ReadFile(name)
+		if err != nil {
+			return err
+		}
+		req, err := http.NewRequest("POST", *base+"/api/images", bytes.NewReader(data))
+		if err != nil {
+			return err
+		}
+		if *token != "" {
+			req.Header.Set("Authorization", "Bearer "+*token)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return err
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			return err
+		}
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("%s: %s", name, bytes.TrimSpace(body))
+		}
+		var out struct{ Path string }
+		if err := json.Unmarshal(body, &out); err != nil {
+			return err
+		}
+		fmt.Printf("![%s](%s)\n", filepath.Base(name), out.Path)
 	}
 	return nil
 }

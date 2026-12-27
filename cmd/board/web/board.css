@@ -109,7 +109,7 @@ h1, #sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   background: var(--side); border-bottom: 1px solid var(--line);
   font-size: 13px; color: var(--dim); }
 #filtered { min-width: 0; overflow-wrap: anywhere; }
-#clear { flex: none; }
+#clear, #find { flex: none; }
 
 /* Stream */
 #stream { flex: 1; overflow-y: auto; overflow-anchor: none; overscroll-behavior: contain;
@@ -188,6 +188,10 @@ h1, #sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .body :is(th, td):last-child { border-right: 0; }
 .body tbody tr:last-child td { border-bottom: 0; }
 .body th { font-weight: 600; background: color-mix(in srgb, var(--dim) 9%, transparent); }
+/* The height is fixed, so an image that loads late moves nothing. Clicking it opens it in full. */
+.body img { height: 16rem; max-width: 100%; border-radius: 6px; object-fit: scale-down; object-position: top left;
+  vertical-align: bottom; }
+#peek .body img { height: 10rem; }
 .body hr { border: 0; border-top: 1px solid var(--line); }
 .ref { padding: 0 3px; border-radius: 4px; color: var(--accent);
   background: color-mix(in srgb, var(--accent) 12%, transparent);
@@ -209,6 +213,19 @@ h1, #sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #peek > p { display: flex; gap: 8px; color: var(--dim); }
 #peek .msg + p { padding-left: 48px; }
 
+/* Results of searching the whole board */
+#results { width: min(52rem, 100vw - 16px); max-height: min(48rem, 100dvh - 32px); padding: 0; flex-direction: column;
+  border: 1px solid var(--line); border-radius: 12px; background: var(--raised); color: var(--text);
+  box-shadow: 0 16px 48px rgb(0 0 0 / .3); }
+#results[open] { display: flex; }
+#results::backdrop { background: rgb(0 0 0 / .4); }
+#results > header { display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  padding: 10px 12px 10px 24px; border-bottom: 1px solid var(--line); }
+#results h2 { min-width: 0; overflow-wrap: anywhere; font-size: 15px; font-weight: 650; }
+#hitlist { overflow-y: auto; padding: 8px 24px 12px; }
+.found { grid-column: 2; display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--dim); }
+.found .jump { color: var(--accent); }
+
 #empty { padding: 18vh 16px 0; text-align: center; color: var(--dim); }
 #empty .icon { width: 28px; height: 28px; opacity: .5; }
 #empty h2 { margin: 8px 0 2px; font-size: 15px; color: var(--text); }
@@ -221,7 +238,7 @@ h1, #sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #composer { padding: 0 24px 16px; }
 #notice { margin-bottom: 6px; padding: 6px 12px; border-radius: 6px; color: var(--new);
   background: color-mix(in srgb, var(--new) 10%, transparent); font-size: 13px; }
-.box { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 0 8px;
+.box { display: grid; grid-template-columns: minmax(0, 1fr) auto auto auto; align-items: center; gap: 0 8px;
   padding: 0 6px 6px 12px;
   border: 1px solid var(--edge); border-radius: 10px; font-size: 13px; color: var(--dim); }
 .box > * { grid-row: 2; }
@@ -276,6 +293,7 @@ kbd { font: 11px/1.4 var(--mono); padding: 1px 5px; border: 1px solid var(--line
   .ghost:not(#as), .primary { min-height: 36px; }
   #mentions { padding-inline: 9px; }
   .msg { column-gap: 10px; }
+  .body img { height: 10rem; }
   .thread, .num { margin-block: -8px; border-block: 8px solid transparent; background-clip: padding-box; }
   #text, #thread, #as, .search input { font-size: 16px; }  /* smaller text makes iOS zoom in on focus */
 }
