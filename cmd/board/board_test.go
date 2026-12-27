@@ -145,7 +145,7 @@ func TestToken(t *testing.T) {
 	}
 
 	// The hook needs the token and sends it.
-	if err := runHook(strings.NewReader(`{}`), io.Discard, "a", srv.URL, ""); err == nil || !strings.Contains(err.Error(), "401") {
+	if err := runHook(strings.NewReader(`{}`), io.Discard, "a", srv.URL, "", true, true); err == nil || !strings.Contains(err.Error(), "401") {
 		t.Errorf("hook without token: %v", err)
 	}
 }
@@ -282,7 +282,7 @@ func TestBoard(t *testing.T) {
 		if out == nil {
 			out = &buf
 		}
-		if err := runHook(strings.NewReader(`{"hook_event_name":"`+event+`"}`), out, name, srv.URL, ""); err != nil && out == &buf {
+		if err := runHook(strings.NewReader(`{"hook_event_name":"`+event+`"}`), out, name, srv.URL, "", true, true); err != nil && out == &buf {
 			t.Fatal(err)
 		}
 		return buf.String()
@@ -454,7 +454,7 @@ func TestImages(t *testing.T) {
 // meaning with a stand-in embeddings API that places texts about sea and
 // ships close together.
 func TestSearch(t *testing.T) {
-	ctx, store, _ := testBoard(t)
+	ctx, store, srv := testBoard(t)
 	for _, text := range []string{"The parser tests were failing on Windows", "Boats leave the harbour at noon", "Lunch is at twelve"} {
 		if _, err := store.Post(ctx, "alice", "", text); err != nil {
 			t.Fatal(err)
@@ -478,9 +478,10 @@ func TestSearch(t *testing.T) {
 		t.Errorf("word search for ship found %v", ids)
 	}
 
-	down := false
+	down, asked := false, 0
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var in struct{ Input []string }
+		asked++
 		if json.NewDecoder(r.Body).Decode(&in); down || r.Header.Get("Authorization") != "Bearer k" {
 			http.Error(w, "no", http.StatusServiceUnavailable)
 			return
@@ -500,26 +501,190 @@ func TestSearch(t *testing.T) {
 		json.NewEncoder(w).Encode(map[string]any{"data": data})
 	}))
 	defer api.Close()
-	if err := store.EnableSemanticSearch(ctx, &Embedder{URL: api.URL, Model: "m", Key: "k"}); err != nil {
+	if err := store.EnableSemanticSearch(ctx, &Embedder{URL: api.URL, Model: "m", Key: "k", RecallMin: 0.9}); err != nil {
 		t.Skip(err)
+	}
+	embedded := func(want int) { // waits until the background work is done
+		t.Helper()
+		for n := 0; n < want; time.Sleep(10 * time.Millisecond) {
+			if err := store.pool.QueryRow(ctx, "SELECT count(*) FROM embeddings").Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 	if _, err := store.Post(ctx, "bob", "", "Boats again"); err != nil { // embedded as it arrives
 		t.Fatal(err)
 	}
-	for n := 0; n < 4; time.Sleep(10 * time.Millisecond) {
-		if err := store.pool.QueryRow(ctx, "SELECT count(*) FROM embeddings").Scan(&n); err != nil {
-			t.Fatal(err)
-		}
-	}
+	embedded(4)
 	if ids, related := search("ship"); len(ids) != 4 || !slices.Contains(ids[:2], 2) || !slices.Contains(ids[:2], 4) || !related[0] {
 		t.Errorf("search by meaning found %v %v, want 2 and 4 first", ids, related)
 	}
 	if ids, related := search("parser"); ids[0] != 1 || related[0] {
 		t.Errorf("a word match is not first: %v %v", ids, related)
 	}
+
+	// Recall by meaning: relevant messages by others, once, and nothing when
+	// nothing fits or the message is still unread.
+	recall := func(reader, text string, files ...string) (ids []int64) {
+		t.Helper()
+		msgs, err := store.Recall(ctx, reader, text, files)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return idsOf(msgs)
+	}
+	if ids := recall("zoe", "repair the ship"); len(ids) != 0 {
+		t.Errorf("recalled unread messages %v", ids)
+	}
+	if err := store.Ack(ctx, "zoe", 4); err != nil {
+		t.Fatal(err)
+	}
+	if ids := recall("zoe", "repair the ship"); len(ids) != 0 {
+		t.Errorf("recalled messages just received: %v", ids)
+	}
+	if _, err := store.pool.Exec(ctx, "UPDATE received SET at = now() - interval '2 hours'"); err != nil {
+		t.Fatal(err)
+	}
+	if ids := recall("zoe", "repair the ship"); !slices.Equal(ids, []int64{2, 4}) {
+		t.Errorf("recalled %v, want [2 4]", ids)
+	}
+	if ids := recall("zoe", "repair the ship"); !slices.Equal(ids, []int64{2, 4}) {
+		t.Errorf("an undelivered recall was not repeated: %v", ids)
+	}
+	if err := store.Recalled(ctx, "zoe", []int64{2, 4}); err != nil {
+		t.Fatal(err)
+	}
+	if ids := recall("zoe", "repair the ship"); len(ids) != 0 {
+		t.Errorf("recalled again: %v", ids)
+	}
+
+	// Messages just received do not crowd out an older one never seen.
+	for range 12 {
+		if _, err := store.Post(ctx, "bob", "", "Boats, boats"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	embedded(16)
+	if _, err := store.pool.Exec(ctx, "DELETE FROM received; UPDATE readers SET last_read = 4 WHERE name = 'zoe'"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Take(ctx, "zoe", 0); err != nil {
+		t.Fatal(err)
+	}
+	if ids := recall("zoe", "repair the ship"); !slices.Equal(ids, []int64{2, 4}) {
+		t.Errorf("recalled %v, want the unseen [2 4]", ids)
+	}
+
+	// The hook sends a prompt only when told to, and only to a board that
+	// recalls by meaning.
+	srv.Config.Handler, _ = newHandler(store, srv.URL, "")
+	prompt := func(prompts bool) string {
+		t.Helper()
+		var out bytes.Buffer
+		if err := runHook(strings.NewReader(`{"hook_event_name":"UserPromptSubmit","prompt":"repair the ship"}`), &out, "zoe", srv.URL, "", true, prompts); err != nil {
+			t.Fatal(err)
+		}
+		return out.String()
+	}
+	asked = 0
+	if got := prompt(false); got != "" || asked != 0 {
+		t.Errorf("without -prompts: %q, %d calls to the embeddings API", got, asked)
+	}
+	store.embedder.RecallMin = 0
+	if u, _ := store.Peek(ctx, "zoe"); u.ByMeaning {
+		t.Error("a board without a threshold claims to recall by meaning")
+	}
+	if got := prompt(true); got != "" || asked != 0 {
+		t.Errorf("without a threshold: %q, %d calls to the embeddings API", got, asked)
+	}
+	store.embedder.RecallMin = 0.9
+	if got := prompt(true); !strings.Contains(got, "#2 ") || asked != 1 {
+		t.Errorf("with -prompts: %q, %d calls to the embeddings API", got, asked)
+	}
+
+	// When the API fails, file matches still come through, and recall leaves
+	// the API alone for a while.
+	if _, err := store.Post(ctx, "bob", "", "hull.go leaks"); err != nil {
+		t.Fatal(err)
+	}
+	embedded(17)
+	if err := store.Ack(ctx, "zoe", 17); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.pool.Exec(ctx, "DELETE FROM received"); err != nil {
+		t.Fatal(err)
+	}
 	down = true
+	if ids := recall("zoe", "repair the ship", "hull.go"); !slices.Equal(ids, []int64{17}) {
+		t.Errorf("with the API down, recalled %v, want [17]", ids)
+	}
+	asked = 0
+	if recall("zoe", "repair the ship"); asked != 0 {
+		t.Error("recall asked the failed API again at once")
+	}
 	if ids, _ := search("parser"); !slices.Equal(ids, []int64{1}) { // falls back to words
 		t.Errorf("with the embeddings API down, search found %v, want [1]", ids)
+	}
+}
+
+// TestFileRecall covers what the hook brings up while an agent works with files.
+func TestFileRecall(t *testing.T) {
+	ctx, store, srv := testBoard(t)
+	for _, text := range []string{"store.go: the cursor must never skip", "my_store.go is unrelated", "see cmd/board/store.go.", "restore.gob"} {
+		if _, err := store.Post(ctx, "bob", "", text); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.Take(ctx, "amy", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.pool.Exec(ctx, "DELETE FROM received"); err != nil {
+		t.Fatal(err)
+	}
+	run := func(input string, recall bool) string {
+		t.Helper()
+		var out bytes.Buffer
+		if err := runHook(strings.NewReader(`{"hook_event_name":"PostToolUse","tool_input":`+input+`}`), &out, "amy", srv.URL, "", recall, false); err != nil {
+			t.Fatal(err)
+		}
+		return out.String()
+	}
+	if got := run(`{"command":"sed -n 1,20p cmd/board/store.go"}`, false); got != "" {
+		t.Errorf("with recall off the hook printed %q", got)
+	}
+	got := run(`{"command":"sed -n 1,20p cmd/board/store.go"}`, true)
+	if !strings.Contains(got, "#1 ") || !strings.Contains(got, "#3 ") || strings.Contains(got, "#2 ") || strings.Contains(got, "#4 ") {
+		t.Errorf("working on store.go brought up %q, want #1 and #3", got)
+	}
+	if got := run(`{"file_path":"/src/cmd/board/store.go"}`, true); got != "" {
+		t.Errorf("brought up again: %q", got)
+	}
+
+	// A late joiner whose latest messages mention the file still hears of the
+	// older ones, up to the limit, and no more however long it works on it.
+	for range 3 {
+		if _, err := store.Post(ctx, "bob", "", "looking at store.go"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.pool.Exec(ctx, "DELETE FROM received"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Take(ctx, "amy", 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := run(`{"file_path":"C:\\src\\store.go"}`, true); !strings.Contains(got, "#1 ") || !strings.Contains(got, "#3 ") {
+		t.Errorf("late joiner got %q, want #1 and #3", got)
+	}
+	if _, err := store.pool.Exec(ctx, "DELETE FROM received WHERE NOT recalled"); err != nil {
+		t.Fatal(err)
+	}
+	if got := run(`{"file_path":"store.go"}`, true); got != "" {
+		t.Errorf("more than two messages recalled for one file: %q", got)
+	}
+
+	if got := filesIn(json.RawMessage(`{"command":["bash","-lc","go test ./... && cat a/b.txt x.go x.go"]}`), json.RawMessage(`{"stdout":"ok\ny.py\n"}`)); !slices.Equal(got, []string{"b.txt", "x.go", "y.py"}) {
+		t.Errorf("filesIn = %v", got)
 	}
 }
 

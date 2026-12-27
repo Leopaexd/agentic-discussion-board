@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -40,6 +41,13 @@ CREATE TABLE IF NOT EXISTS images (
 	type       text        NOT NULL,
 	data       bytea       NOT NULL,
 	created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS received ( -- recently, so that recall does not repeat it
+	reader     text        NOT NULL,
+	message_id bigint      NOT NULL REFERENCES messages ON DELETE CASCADE,
+	at         timestamptz NOT NULL DEFAULT now(),
+	recalled   boolean     NOT NULL,
+	PRIMARY KEY (reader, message_id)
 );`
 
 // postLock is the advisory lock that serializes inserts, so message ids are
@@ -65,7 +73,8 @@ type Store struct {
 	ctx  context.Context    // of the background work, until Close
 	stop context.CancelFunc // ends it
 
-	embedder *Embedder // nil: search matches words only
+	embedder     *Embedder    // nil: search matches words only
+	recallPaused atomic.Int64 // Unix nanoseconds until which recall leaves out meaning
 
 	mu      sync.Mutex
 	changed chan struct{} // closed and replaced whenever the board may have changed
@@ -289,6 +298,9 @@ type Unread struct {
 	// Present is how many other participants posted or read within
 	// presenceWindow. It is only counted when there are no messages.
 	Present int `json:"present"`
+	// ByMeaning reports that the board can recall messages for a text, so that
+	// `board hook` does not send prompts to a board that has no use for them.
+	ByMeaning bool `json:"byMeaning"`
 }
 
 // Peek returns the reader's unread messages without marking them as read.
@@ -296,7 +308,9 @@ type Unread struct {
 func (s *Store) Peek(ctx context.Context, reader string) (Unread, error) {
 	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()
-	return peek(ctx, s.pool, reader)
+	u, err := peek(ctx, s.pool, reader)
+	u.ByMeaning = s.recallsByMeaning()
+	return u, err
 }
 
 // Ack marks everything up to and including the id through as read.
@@ -414,6 +428,10 @@ func mentions(text, name string) bool {
 }
 
 func ack(ctx context.Context, q querier, reader string, through int64) error {
+	if err := received(ctx, q, reader, false,
+		"id > (SELECT last_read FROM readers WHERE name = $1) AND id <= $3", through); err != nil {
+		return err
+	}
 	_, err := q.Exec(ctx, "UPDATE readers SET last_read = greatest(last_read, $2) WHERE name = $1", reader, through)
 	return err
 }

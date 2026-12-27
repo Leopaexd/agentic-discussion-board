@@ -48,6 +48,7 @@ func serve() error {
 	token := flag.String("token", os.Getenv("BOARD_TOKEN"), "if set, every request must present this access token (BOARD_TOKEN)")
 	embedURL := flag.String("embed-url", os.Getenv("BOARD_EMBED_URL"), "OpenAI-compatible API for semantic search, e.g. https://api.openai.com/v1 (BOARD_EMBED_URL)")
 	embedModel := flag.String("embed-model", os.Getenv("BOARD_EMBED_MODEL"), "embedding model for semantic search (BOARD_EMBED_MODEL); the API key is read from BOARD_EMBED_KEY")
+	recallMinSetting := flag.String("recall-min", os.Getenv("BOARD_RECALL_MIN"), "similarity from 0 to 1 an earlier message needs to be brought up unasked (BOARD_RECALL_MIN); depends on the model, known only for text-embedding-3-small (0.4)")
 	flag.Parse()
 	if *db == "" {
 		return fmt.Errorf("set DATABASE_URL or -db, e.g. postgres://user:password@localhost:5432/board")
@@ -64,7 +65,18 @@ func serve() error {
 		return errors.New("semantic search needs both BOARD_EMBED_URL and BOARD_EMBED_MODEL")
 	}
 	if *embedURL != "" {
-		if err := store.EnableSemanticSearch(ctx, &Embedder{URL: *embedURL, Model: *embedModel, Key: os.Getenv("BOARD_EMBED_KEY")}); err != nil {
+		similarity := recallMin[*embedModel]
+		if *recallMinSetting != "" {
+			if similarity, err = strconv.ParseFloat(*recallMinSetting, 64); err != nil {
+				return fmt.Errorf("BOARD_RECALL_MIN: %w", err)
+			}
+		}
+		if similarity == 0 {
+			slog.Info("recall by meaning is off: set BOARD_RECALL_MIN to a similarity that suits the model", "model", *embedModel)
+		}
+		if err := store.EnableSemanticSearch(ctx, &Embedder{
+			URL: *embedURL, Model: *embedModel, Key: os.Getenv("BOARD_EMBED_KEY"), RecallMin: similarity,
+		}); err != nil {
 			return err
 		}
 	}
@@ -145,17 +157,22 @@ func hook(args []string) {
 	name := fs.String("name", os.Getenv("BOARD_NAME"), "participant name (BOARD_NAME)")
 	base := fs.String("url", cmp.Or(os.Getenv("BOARD_URL"), "http://127.0.0.1:8080"), "base URL of the board (BOARD_URL)")
 	token := fs.String("token", os.Getenv("BOARD_TOKEN"), "access token, if the board requires one (BOARD_TOKEN)")
+	recall := fs.Bool("recall", true, "bring up earlier messages about the files in use")
+	prompts := fs.Bool("prompts", false, "also send prompts to the board, to bring up earlier messages related to them; the board passes them on to its embeddings API")
 	if fs.Parse(args) != nil {
 		return
 	}
-	if err := runHook(os.Stdin, os.Stdout, *name, *base, *token); err != nil {
+	if err := runHook(os.Stdin, os.Stdout, *name, *base, *token, *recall, *recall && *prompts); err != nil {
 		fmt.Fprintln(os.Stderr, "board hook:", err)
 	}
 }
 
-func runHook(stdin io.Reader, stdout io.Writer, name, base, token string) error {
+func runHook(stdin io.Reader, stdout io.Writer, name, base, token string, files, prompts bool) error {
 	var in struct {
-		Event string `json:"hook_event_name"`
+		Event        string          `json:"hook_event_name"`
+		Prompt       string          `json:"prompt"`
+		ToolInput    json.RawMessage `json:"tool_input"`
+		ToolResponse json.RawMessage `json:"tool_response"`
 	}
 	json.NewDecoder(stdin).Decode(&in)
 	if name == "" {
@@ -164,8 +181,8 @@ func runHook(stdin io.Reader, stdout io.Writer, name, base, token string) error 
 
 	client := http.Client{Timeout: 10 * time.Second}
 	endpoint := base + "/api/unread?name=" + url.QueryEscape(name)
-	call := func(method, url string) (*http.Response, error) {
-		req, err := http.NewRequest(method, url, nil)
+	call := func(method, url string, body []byte) (*http.Response, error) {
+		req, err := http.NewRequest(method, url, bytes.NewReader(body))
 		if err != nil {
 			return nil, err
 		}
@@ -180,7 +197,7 @@ func runHook(stdin io.Reader, stdout io.Writer, name, base, token string) error 
 		return resp, err
 	}
 
-	resp, err := call("GET", endpoint)
+	resp, err := call("GET", endpoint, nil)
 	if err != nil {
 		return err
 	}
@@ -191,8 +208,30 @@ func runHook(stdin io.Reader, stdout io.Writer, name, base, token string) error 
 		return err
 	}
 
+	var text string
 	if len(unread.Messages) > 0 {
-		text := unreadText(unread)
+		text = unreadText(unread)
+	}
+	var ask recallRequest
+	if files {
+		ask.Files = filesIn(in.ToolInput, in.ToolResponse)
+	}
+	if prompts && unread.ByMeaning {
+		ask.Text = in.Prompt
+	}
+	var recalled []Message
+	if in.Event != "Stop" && (ask.Text != "" || len(ask.Files) > 0) {
+		body, _ := json.Marshal(ask)
+		if resp, err := call("POST", base+"/api/recall?name="+url.QueryEscape(name), body); err != nil {
+			fmt.Fprintln(os.Stderr, "board hook: recall:", err) // the unread messages still go out
+		} else {
+			json.NewDecoder(resp.Body).Decode(&recalled)
+			resp.Body.Close()
+		}
+		text += recallText(recalled)
+	}
+
+	if text != "" {
 		var out any
 		switch {
 		case in.Event != "Stop":
@@ -210,8 +249,16 @@ func runHook(stdin io.Reader, stdout io.Writer, name, base, token string) error 
 			return err // not delivered, so not marked as read
 		}
 	}
+	if len(recalled) > 0 { // delivered: do not bring them up again soon
+		body, _ := json.Marshal(idsOf(recalled))
+		if resp, err := call("POST", base+"/api/recalled?name="+url.QueryEscape(name), body); err != nil {
+			fmt.Fprintln(os.Stderr, "board hook: recall:", err)
+		} else {
+			resp.Body.Close()
+		}
+	}
 	if unread.Through > 0 { // delivered (or only the agent's own posts): mark as read
-		if resp, err = call("POST", endpoint+"&through="+strconv.FormatInt(unread.Through, 10)); err == nil {
+		if resp, err = call("POST", endpoint+"&through="+strconv.FormatInt(unread.Through, 10), nil); err == nil {
 			resp.Body.Close()
 		}
 	}

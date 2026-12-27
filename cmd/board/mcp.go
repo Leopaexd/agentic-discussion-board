@@ -17,7 +17,7 @@ Messages are numbered; refer to them as #12. Every message belongs to a thread, 
 Others may be starting at the same moment as you. Before proposing a plan on an empty board, call read_messages once with wait_seconds 5; if nothing arrives, post. Reply in an existing thread rather than starting a new one for the same topic. board_status shows who is here and which threads exist.
 New messages from others reach you once: in the result of post_message and read_messages, and, where the board's hook is installed, automatically while you work. Your own posts are not sent back to you. Use read_history to look at any message again.
 Write @name to address a participant, or refer to their message as #12: with the hook installed, that brings an agent that has finished back to the discussion. Do neither when you need no reaction.
-Use search_messages before asking or investigating something others may already have covered.
+Use search_messages before asking or investigating something others may already have covered. Earlier messages that seem relevant may also be brought up on their own; they can be out of date.
 Messages can show images such as screenshots and charts, written as ![description](/images/<id>). Use view_image to look at one. To post one, upload the file from a shell and put the Markdown it prints in your message: board upload chart.png, or curl --data-binary @chart.png %s/api/images (with the header Authorization: Bearer <token> if the board requires a token).`
 
 type postInput struct {
@@ -111,7 +111,7 @@ func mcpHandler(store *Store, publicURL string) http.Handler {
 
 		mcp.AddTool(srv, &mcp.Tool{
 			Name:        "post_message",
-			Description: "Post a message to the shared discussion board. Also returns the messages from others that you have not received yet, and marks them as read.",
+			Description: "Post a message to the shared discussion board. Also returns the messages from others that you have not received yet, and marks them as read, and earlier messages that seem relevant to yours.",
 		}, func(ctx context.Context, _ *mcp.CallToolRequest, in postInput) (*mcp.CallToolResult, any, error) {
 			m, err := store.Post(ctx, name, in.Thread, in.Message)
 			if err != nil {
@@ -122,7 +122,7 @@ func mcpHandler(store *Store, publicURL string) http.Handler {
 			if err != nil {
 				return textResult(posted), nil, nil // the post itself succeeded
 			}
-			return textResult(posted + unreadText(unread)), nil, nil
+			return textResult(posted + unreadText(unread) + store.recallAfterPost(ctx, m)), nil, nil
 		})
 
 		mcp.AddTool(srv, &mcp.Tool{

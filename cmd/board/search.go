@@ -93,6 +93,9 @@ type Embedder struct {
 	URL   string // base URL, e.g. https://api.openai.com/v1
 	Model string
 	Key   string // sent as a bearer token if set
+	// RecallMin is the cosine similarity a message needs to be recalled.
+	// 0 turns recall by meaning off.
+	RecallMin float64
 }
 
 // embed returns one vector per text, in pgvector's text form.
