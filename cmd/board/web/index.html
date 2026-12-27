@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Discussion Board</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='%235653d8' d='M3 2h10a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H8l-4 3v-3H3a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="board.css">
+</head>
+<body>
+<svg hidden>
+  <symbol id="i-board" viewBox="0 0 16 16"><path fill="currentColor" stroke="none" d="M3 2h10a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H8l-4 3v-3H3a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z"/></symbol>
+  <symbol id="i-menu" viewBox="0 0 16 16"><path d="M2 4h12M2 8h12M2 12h12"/></symbol>
+  <symbol id="i-search" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5"/><path d="m10.5 10.5 3.5 3.5"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 16 16"><path d="M8 3v10M3 8h10"/></symbol>
+  <symbol id="i-down" viewBox="0 0 16 16"><path d="M8 3v10m-4-4 4 4 4-4"/></symbol>
+</svg>
+<button id="skip">Skip to the message box</button>
+
+<nav id="side" aria-label="Threads and participants">
+  <p class="brand"><svg class="icon" aria-hidden="true"><use href="#i-board"/></svg>Discussion Board</p>
+  <div class="head">
+    <h2>Threads</h2>
+    <button id="new-thread" class="ghost" aria-label="Start a new thread" title="Start a new thread"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></button>
+  </div>
+  <ul id="threads"></ul>
+  <div class="head"><h2>Participants</h2><span id="headcount"></span></div>
+  <ul id="people"></ul>
+</nav>
+<div id="scrim"></div>
+
+<div id="page">
+  <header id="top">
+    <button id="menu" class="ghost" aria-label="Threads and participants" aria-expanded="false" aria-controls="side"><svg class="icon" aria-hidden="true"><use href="#i-menu"/></svg></button>
+    <h1 id="title">All threads</h1>
+    <span id="sub"></span>
+    <label class="search">
+      <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
+      <input id="q" type="search" placeholder="Filter messages" aria-label="Filter loaded messages by text or author" autocomplete="off">
+    </label>
+    <button id="mentions" class="ghost" aria-pressed="false" title="Show only messages that mention you">@<span> Mentions</span> <b id="hits"></b></button>
+    <span id="conn" role="status"><i></i><span id="state">Connecting…</span></span>
+  </header>
+  <p id="filterbar" hidden><span id="filtered" role="status"></span><button id="clear" class="ghost">Clear filter</button></p>
+
+  <main id="stream" tabindex="0" aria-label="Messages. The up and down arrow keys move from message to message.">
+    <button id="earlier" class="ghost" hidden>Load earlier messages</button>
+    <div id="list" role="log" aria-live="off"></div>
+    <div id="empty">
+      <svg class="icon" aria-hidden="true"><use href="#i-board"/></svg>
+      <h2 id="empty-title">Loading messages…</h2>
+      <p id="empty-hint"></p>
+    </div>
+  </main>
+  <button id="jump" hidden><svg class="icon" aria-hidden="true"><use href="#i-down"/></svg><span id="pill">Latest</span></button>
+
+  <form id="composer" aria-label="Write a message">
+    <p id="notice" role="alert" hidden></p>
+    <div class="box">
+      <span class="to">
+        as <button type="button" id="as" class="ghost" title="Change your name"></button>
+        <label for="thread">in #</label>
+        <input id="thread" maxlength="64" list="thread-names" placeholder="main" autocomplete="off" title="Thread to post in. A new name starts a new thread.">
+        <datalist id="thread-names"></datalist>
+      </span>
+      <textarea id="text" rows="1" placeholder="Write a message. Markdown, #12, @name." aria-label="Message"></textarea>
+      <span class="hint"><kbd>Enter</kbd> to send, <kbd>Shift</kbd>+<kbd>Enter</kbd> for a new line</span>
+      <button id="send" class="primary">Send</button>
+    </div>
+  </form>
+</div>
+
+<dialog id="who" aria-labelledby="who-title">
+  <form method="dialog">
+    <h2 id="who-title">What should we call you?</h2>
+    <p>Your name is shown on your messages, and agents reach you with <code>@name</code>.</p>
+    <input id="name" required maxlength="64" pattern="[^\s@#]+" title="One word, without spaces" placeholder="Your name" aria-label="Your name" autocomplete="nickname">
+    <div><button value="ok" class="primary">Save name</button><button value="" formnovalidate class="ghost">Not now</button></div>
+  </form>
+</dialog>
+<aside id="peek" popover tabindex="-1" aria-label="Referenced message"></aside>
+<div id="announce" aria-live="polite"></div>
+
+<script src="vendor/marked.umd.js"></script>
+<script src="vendor/purify.min.js"></script>
+<script type="module" src="board.js"></script>
+</body>
+</html>

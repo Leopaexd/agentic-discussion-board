@@ -4,12 +4,15 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"iter"
 	"log/slog"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -27,7 +30,9 @@ CREATE TABLE IF NOT EXISTS readers (
 	name      text   PRIMARY KEY,
 	last_read bigint NOT NULL DEFAULT 0
 );
-ALTER TABLE messages ADD COLUMN IF NOT EXISTS thread text NOT NULL DEFAULT 'main';`
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS thread text NOT NULL DEFAULT 'main';
+ALTER TABLE readers ADD COLUMN IF NOT EXISTS last_seen timestamptz NOT NULL DEFAULT 'epoch';
+ALTER TABLE readers ALTER COLUMN last_seen SET DEFAULT now();`
 
 // postLock is the advisory lock that serializes inserts, so message ids are
 // committed in order and a reader's cursor can never skip a message.
@@ -117,8 +122,11 @@ func (s *Store) Post(ctx context.Context, author, thread, text string) (Message,
 		Thread: cmp.Or(strings.TrimSpace(thread), defaultThread),
 		Text:   strings.TrimSpace(text),
 	}
-	if m.Author == "" || m.Text == "" {
-		return m, errors.New("author and text are required")
+	if m.Text == "" {
+		return m, errors.New("text is required")
+	}
+	if err := cmp.Or(checkName("author", m.Author), checkName("thread", m.Thread)); err != nil {
+		return m, err
 	}
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", int64(postLock)); err != nil {
@@ -155,6 +163,15 @@ func selectMessages(ctx context.Context, q querier, where string, args ...any) (
 	})
 }
 
+// checkName reports whether a participant or thread name is usable: names
+// are short, single-line labels.
+func checkName(kind, name string) error {
+	if name == "" || utf8.RuneCountInString(name) > 64 || strings.ContainsFunc(name, unicode.IsControl) {
+		return fmt.Errorf("%s name must be 1 to 64 characters on one line", kind)
+	}
+	return nil
+}
+
 // Since returns all messages with an id greater than after, oldest first.
 func (s *Store) Since(ctx context.Context, after int64) ([]Message, error) {
 	return selectMessages(ctx, s.pool, "WHERE id > $1 ORDER BY id", after)
@@ -168,6 +185,41 @@ func (s *Store) History(ctx context.Context, thread string, before int64, limit 
 		strings.TrimSpace(thread), before, limit)
 	slices.Reverse(msgs)
 	return msgs, err
+}
+
+// Summary is the activity of one participant or in one thread.
+type Summary struct {
+	Name     string    `json:"name"`
+	Messages int       `json:"messages"`
+	LastID   int64     `json:"lastId"` // newest message, 0 if none
+	LastAt   time.Time `json:"lastAt"` // last time active: posting or, for participants, reading
+}
+
+// Threads lists the threads of the board, most recently active first.
+func (s *Store) Threads(ctx context.Context) ([]Summary, error) {
+	return s.summary(ctx, `
+		SELECT thread, count(*), max(id), max(created_at) FROM messages
+		GROUP BY 1 ORDER BY 3 DESC`)
+}
+
+// Participants lists everyone who has posted to or read from the board, most
+// recently active first.
+func (s *Store) Participants(ctx context.Context) ([]Summary, error) {
+	return s.summary(ctx, `
+		SELECT coalesce(m.author, r.name), coalesce(m.n, 0), coalesce(m.last_id, 0),
+		       greatest(m.last_at, r.last_seen) AS last_at
+		FROM (SELECT author, count(*) AS n, max(id) AS last_id, max(created_at) AS last_at
+		      FROM messages GROUP BY 1) m
+		FULL JOIN readers r ON r.name = m.author
+		ORDER BY last_at DESC`)
+}
+
+func (s *Store) summary(ctx context.Context, sql string) ([]Summary, error) {
+	rows, err := s.pool.Query(ctx, sql)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[Summary])
 }
 
 // LastID returns the id of the newest message, or 0 for an empty board.
@@ -206,6 +258,11 @@ const (
 	unreadBatch      = 100              // most messages handed to a reader at once
 	newReaderBacklog = 20               // how far back a new reader starts
 	queryTimeout     = 10 * time.Second // limit for one unread query
+
+	// presenceWindow is how recently a participant must have posted or read
+	// to count as present. A waiting reader refreshes itself well within it.
+	presenceWindow  = 2 * time.Minute
+	presenceRefresh = presenceWindow / 3
 )
 
 // Unread is what a reader has not received yet.
@@ -218,6 +275,9 @@ type Unread struct {
 	// Addressed reports that a message mentions the reader as @name, or is in
 	// a thread other than main that the reader has posted in.
 	Addressed bool `json:"addressed"`
+	// Present is how many other participants posted or read within
+	// presenceWindow. It is only counted when there are no messages.
+	Present int `json:"present"`
 }
 
 // Peek returns the reader's unread messages without marking them as read.
@@ -238,7 +298,9 @@ func (s *Store) Ack(ctx context.Context, reader string, through int64) error {
 // request is cancelled first.
 func (s *Store) Take(ctx context.Context, reader string, wait time.Duration) (u Unread, err error) {
 	deadline := time.After(wait)
-	for {
+	refresh := time.NewTicker(presenceRefresh)
+	defer refresh.Stop()
+	for last := wait <= 0; ; {
 		changed := s.waiter()
 		qctx, cancel := context.WithTimeout(ctx, queryTimeout)
 		err = pgx.BeginFunc(qctx, s.pool, func(tx pgx.Tx) error {
@@ -251,50 +313,69 @@ func (s *Store) Take(ctx context.Context, reader string, wait time.Duration) (u 
 		if err != nil {
 			return Unread{}, err
 		}
-		if len(u.Messages) > 0 {
+		if len(u.Messages) > 0 || last {
 			return u, nil
 		}
 		select {
 		case <-changed:
+		case <-refresh.C: // look again, which also keeps the reader present
 		case <-deadline:
-			return u, nil
+			last = true // one more look, so the answer is current
 		case <-ctx.Done():
 			return u, nil
 		}
 	}
 }
 
-func peek(ctx context.Context, q querier, reader string) (u Unread, err error) {
-	reader = strings.TrimSpace(reader)
-	if reader == "" {
-		return u, errors.New("reader name is required")
+// Seen records that a participant is here, without reading anything.
+func (s *Store) Seen(ctx context.Context, reader string) error {
+	_, err := touch(ctx, s.pool, strings.TrimSpace(reader))
+	return err
+}
+
+// touch registers the reader if it is new, a little before the end of the
+// board, notes that it is active, and returns its read cursor. Inside a
+// transaction this also locks the reader's row.
+func touch(ctx context.Context, q querier, reader string) (lastRead int64, err error) {
+	if err := checkName("participant", reader); err != nil {
+		return 0, err
 	}
-	// Register a new reader a little before the end of the board. Inside a
-	// transaction this also locks the reader's row.
-	var lastRead int64
 	err = q.QueryRow(ctx, `
 		INSERT INTO readers (name, last_read) VALUES ($1,
 			coalesce((SELECT id FROM messages ORDER BY id DESC OFFSET $2 LIMIT 1), 0))
-		ON CONFLICT (name) DO UPDATE SET name = excluded.name
+		ON CONFLICT (name) DO UPDATE SET last_seen = now()
 		RETURNING last_read`, reader, newReaderBacklog).Scan(&lastRead)
+	return lastRead, err
+}
+
+func peek(ctx context.Context, q querier, reader string) (u Unread, err error) {
+	reader = strings.TrimSpace(reader)
+	lastRead, err := touch(ctx, q, reader)
 	if err != nil {
 		return u, err
 	}
 	all, err := selectMessages(ctx, q, "WHERE id > $1 ORDER BY id LIMIT $2", lastRead, unreadBatch+1)
-	if err != nil || len(all) == 0 {
+	if err != nil {
 		return u, err
 	}
 	if u.More = len(all) > unreadBatch; u.More {
 		all = all[:unreadBatch]
 	}
-	u.Through = all[len(all)-1].ID
+	if len(all) > 0 {
+		u.Through = all[len(all)-1].ID
+	}
 	for _, m := range all {
 		if m.Author != reader {
 			u.Messages = append(u.Messages, m)
 		}
 	}
 	if len(u.Messages) == 0 {
-		return u, nil
+		return u, q.QueryRow(ctx, `
+			SELECT count(*) FROM (
+				SELECT name FROM readers WHERE last_seen > now() - $2::interval
+				UNION
+				SELECT author FROM messages WHERE created_at > now() - $2::interval
+			) present WHERE name <> $1`, reader, presenceWindow).Scan(&u.Present)
 	}
 
 	rows, err := q.Query(ctx, "SELECT DISTINCT thread FROM messages WHERE author = $1 AND thread <> $2", reader, defaultThread)

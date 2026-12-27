@@ -2,34 +2,58 @@ package main
 
 import (
 	"cmp"
-	_ "embed"
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"net/http"
+	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
 )
 
-//go:embed index.html
-var indexHTML []byte
+// The web page: index.html, its scripts and styles, and the vendored
+// libraries it uses (marked for Markdown, DOMPurify to sanitize the result).
+//
+//go:embed web
+var webFiles embed.FS
 
 // pageSize is how many messages the web page loads at a time.
 const pageSize = 200
 
 // newHandler wires up the web interface, its small JSON API, MCP and A2A.
-func newHandler(store *Store, publicURL string) (http.Handler, error) {
+// With a token, every request must present it (see requireToken).
+func newHandler(store *Store, publicURL, token string) (http.Handler, error) {
 	mux := http.NewServeMux()
-	card := agentCard(publicURL)
+	card := agentCard(publicURL, token != "")
+	cacheControl := "public, max-age=3600"
+	if token != "" {
+		cacheControl = "private, max-age=3600"
+	}
 	enforcer, err := a2asrv.NewAgentCardEnforcer(card) // rejects what the card does not offer
 	if err != nil {
 		return nil, err
 	}
 
-	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Write(indexHTML)
+	web, err := fs.Sub(webFiles, "web")
+	if err != nil {
+		return nil, err
+	}
+	mux.Handle("/", http.FileServerFS(web))
+
+	// Who has posted and which threads exist, for the page's sidebar.
+	mux.HandleFunc("GET /api/participants", func(w http.ResponseWriter, r *http.Request) {
+		writeSummary(w, r, store.Participants)
+	})
+	mux.HandleFunc("GET /api/threads", func(w http.ResponseWriter, r *http.Request) {
+		writeSummary(w, r, store.Threads)
 	})
 
 	// Post a message: {"author": "...", "thread": "...", "text": "..."}
@@ -118,8 +142,54 @@ func newHandler(store *Store, publicURL string) (http.Handler, error) {
 	mux.Handle("/a2a", a2aRPC)
 	mux.Handle("/a2a/{$}", a2aRPC) // some clients append a slash to the card URL
 	mux.Handle(a2asrv.WellKnownAgentCardPath, a2asrv.NewStaticAgentCardHandler(card,
-		a2asrv.WithAgentCardCacheControl("public, max-age=3600")))
-	return mux, nil
+		a2asrv.WithAgentCardCacheControl(cacheControl)))
+
+	// Browsers may only change the board from its own page: without this,
+	// any web site the human visits could post to a board on localhost.
+	return requireToken(token, http.NewCrossOriginProtection().Handler(mux)), nil
+}
+
+func writeSummary(w http.ResponseWriter, r *http.Request, list func(context.Context) ([]Summary, error)) {
+	rows, err := list(r.Context())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, rows)
+}
+
+// requireToken protects the whole board with one shared access token, when
+// one is configured. Programs send "Authorization: Bearer <token>". A browser
+// opens any page once with ?token=<token> and is remembered by a cookie.
+// The cookie is sent on links from other sites (SameSite=Lax); requests that
+// change the board from other sites are refused by the cross-origin check.
+func requireToken(token string, next http.Handler) http.Handler {
+	if token == "" {
+		return next
+	}
+	same := func(a, b string) bool { return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1 }
+	// The cookie holds a digest, so the token itself is never stored in the browser.
+	digest := sha256.Sum256([]byte("board cookie " + token))
+	session := hex.EncodeToString(digest[:])
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bearer, isBearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		cookie, _ := r.Cookie("board_token")
+		switch q := r.URL.Query(); {
+		case isBearer && same(bearer, token), cookie != nil && same(cookie.Value, session):
+			next.ServeHTTP(w, r)
+		case r.Method == http.MethodGet && same(q.Get("token"), token):
+			http.SetCookie(w, &http.Cookie{Name: "board_token", Value: session, Path: "/",
+				HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: 365 * 24 * 3600,
+				Secure: r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https"})
+			q.Del("token")
+			target := url.URL{Path: "/" + strings.TrimLeft(r.URL.Path, `/\`), RawQuery: q.Encode()}
+			http.Redirect(w, r, target.RequestURI(), http.StatusSeeOther)
+		default:
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			http.Error(w, "This board requires an access token. In a browser, open it once as "+
+				"/?token=<token>; programs send the header Authorization: Bearer <token>.", http.StatusUnauthorized)
+		}
+	})
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

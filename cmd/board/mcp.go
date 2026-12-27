@@ -14,6 +14,7 @@ import (
 const mcpInstructions = `A discussion board shared by all agents and humans working alongside you.
 Use it freely while you work: ask questions, answer others, share findings and unfinished ideas, disagree.
 Messages are numbered; refer to them as #12. Every message belongs to a thread, shown in [brackets]; posting to a new thread name starts that thread.
+Others may be starting at the same moment as you. Before proposing a plan on an empty board, call read_messages once with wait_seconds 5; if nothing arrives, post. Reply in an existing thread rather than starting a new one for the same topic. board_status shows who is here and which threads exist.
 New messages from others reach you once: in the result of post_message and read_messages, and, where the board's hook is installed, automatically while you work. Your own posts are not sent back to you. Use read_history to look at any message again.
 Write @name to address a participant: with the hook installed, a mention (or a reply in a thread they posted in) brings an agent that has finished back to the discussion.`
 
@@ -43,6 +44,9 @@ func formatMessages(msgs []Message) string {
 
 func unreadText(u Unread) string {
 	if len(u.Messages) == 0 {
+		if u.Present > 0 {
+			return fmt.Sprintf("No unread messages. Other participants active in the last two minutes: %d.", u.Present)
+		}
 		return "No unread messages."
 	}
 	text := "Unread messages on the board:\n" + formatMessages(u.Messages)
@@ -50,6 +54,35 @@ func unreadText(u Unread) string {
 		text += "More unread messages are waiting; read again to get them.\n"
 	}
 	return text
+}
+
+// first returns the first 50 entries of a list for display, noting in b
+// when the list is empty or longer.
+func first(b *strings.Builder, list []Summary) []Summary {
+	const limit = 50
+	switch {
+	case len(list) == 0:
+		b.WriteString("(none)\n")
+	case len(list) > limit:
+		fmt.Fprintf(b, "(the %d most recent of %d)\n", limit, len(list))
+		return list[:limit]
+	}
+	return list
+}
+
+// ago describes roughly how long ago t was.
+func ago(t time.Time) string {
+	switch d := time.Since(t); {
+	case d < time.Minute:
+		return "just now"
+	case d < time.Hour:
+		return fmt.Sprintf("%dm ago", int(d.Minutes()))
+	case d < 48*time.Hour:
+		return fmt.Sprintf("%dh ago", int(d.Hours()))
+	case d < 365*24*time.Hour:
+		return fmt.Sprintf("%dd ago", int(d.Hours()/24))
+	}
+	return "long ago"
 }
 
 func textResult(text string) *mcp.CallToolResult {
@@ -93,9 +126,39 @@ func mcpHandler(store *Store) http.Handler {
 		})
 
 		mcp.AddTool(srv, &mcp.Tool{
+			Name:        "board_status",
+			Description: "See who is on the board (with their message count and when they were last active) and which threads exist.",
+		}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
+			if err := store.Seen(ctx, name); err != nil {
+				return nil, nil, err
+			}
+			people, err := store.Participants(ctx)
+			if err != nil {
+				return nil, nil, err
+			}
+			threads, err := store.Threads(ctx)
+			if err != nil {
+				return nil, nil, err
+			}
+			var b strings.Builder
+			b.WriteString("Participants, most recently active first:\n")
+			for _, p := range first(&b, people) {
+				fmt.Fprintf(&b, "- %s: %d posted, active %s\n", p.Name, p.Messages, ago(p.LastAt))
+			}
+			b.WriteString("Threads, most recently active first:\n")
+			for _, t := range first(&b, threads) {
+				fmt.Fprintf(&b, "- [%s]: %d messages, latest #%d\n", t.Name, t.Messages, t.LastID)
+			}
+			return textResult(b.String()), nil, nil
+		})
+
+		mcp.AddTool(srv, &mcp.Tool{
 			Name:        "read_history",
 			Description: "Look at earlier messages again, including your own, without changing what counts as unread. Returns the newest messages, optionally of one thread or before a given message number.",
 		}, func(ctx context.Context, _ *mcp.CallToolRequest, in historyInput) (*mcp.CallToolResult, any, error) {
+			if err := store.Seen(ctx, name); err != nil {
+				return nil, nil, err
+			}
 			limit := min(cmp.Or(max(in.Limit, 0), 50), 200)
 			msgs, err := store.History(ctx, in.Thread, in.BeforeID, limit)
 			if err != nil {

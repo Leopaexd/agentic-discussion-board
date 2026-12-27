@@ -8,14 +8,17 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -35,6 +38,7 @@ func serve() error {
 	addr := flag.String("addr", cmp.Or(os.Getenv("BOARD_ADDR"), "127.0.0.1:8080"), "address to listen on (BOARD_ADDR)")
 	db := flag.String("db", os.Getenv("DATABASE_URL"), "PostgreSQL connection string (DATABASE_URL)")
 	publicURL := flag.String("url", os.Getenv("BOARD_URL"), "public base URL advertised to A2A clients (BOARD_URL), default http://<addr>")
+	token := flag.String("token", os.Getenv("BOARD_TOKEN"), "if set, every request must present this access token (BOARD_TOKEN)")
 	flag.Parse()
 	if *db == "" {
 		return fmt.Errorf("set DATABASE_URL or -db, e.g. postgres://user:password@localhost:5432/board")
@@ -48,7 +52,11 @@ func serve() error {
 	}
 	defer store.Close()
 
-	handler, err := newHandler(store, cmp.Or(*publicURL, "http://"+*addr))
+	if *token != strings.TrimSpace(*token) {
+		return errors.New("the access token must not start or end with white space")
+	}
+	base := cmp.Or(*publicURL, "http://"+*addr)
+	handler, err := newHandler(store, base, *token)
 	if err != nil {
 		return err
 	}
@@ -61,7 +69,7 @@ func serve() error {
 		<-ctx.Done()
 		srv.Close()
 	}()
-	slog.Info("discussion board running", "url", "http://"+*addr)
+	slog.Info("discussion board running", "url", base, "listening", *addr, "token", *token != "")
 	if err := srv.ListenAndServe(); err != http.ErrServerClosed {
 		return err
 	}
@@ -73,36 +81,54 @@ func serve() error {
 // read. It always exits successfully, so a board problem cannot disturb the
 // agent's work; problems are reported on stderr.
 func hook(args []string) {
-	fs := flag.NewFlagSet("hook", flag.ExitOnError)
+	fs := flag.NewFlagSet("hook", flag.ContinueOnError) // a mistyped flag must not fail the agent's hook
 	name := fs.String("name", os.Getenv("BOARD_NAME"), "participant name (BOARD_NAME)")
 	base := fs.String("url", cmp.Or(os.Getenv("BOARD_URL"), "http://127.0.0.1:8080"), "base URL of the board (BOARD_URL)")
-	fs.Parse(args)
+	token := fs.String("token", os.Getenv("BOARD_TOKEN"), "access token, if the board requires one (BOARD_TOKEN)")
+	if fs.Parse(args) != nil {
+		return
+	}
+	if err := runHook(os.Stdin, os.Stdout, *name, *base, *token); err != nil {
+		fmt.Fprintln(os.Stderr, "board hook:", err)
+	}
+}
 
+func runHook(stdin io.Reader, stdout io.Writer, name, base, token string) error {
 	var in struct {
 		Event string `json:"hook_event_name"`
 	}
-	json.NewDecoder(os.Stdin).Decode(&in)
+	json.NewDecoder(stdin).Decode(&in)
+	if name == "" {
+		return errors.New("no participant name; use -name or BOARD_NAME")
+	}
 
-	if *name == "" {
-		fmt.Fprintln(os.Stderr, "board hook: no participant name; use -name or BOARD_NAME")
-		return
-	}
 	client := http.Client{Timeout: 10 * time.Second}
-	endpoint := *base + "/api/unread?name=" + url.QueryEscape(*name)
-	resp, err := client.Get(endpoint)
+	endpoint := base + "/api/unread?name=" + url.QueryEscape(name)
+	call := func(method, url string) (*http.Response, error) {
+		req, err := http.NewRequest(method, url, nil)
+		if err != nil {
+			return nil, err
+		}
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, err := client.Do(req)
+		if err == nil && resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			return nil, fmt.Errorf("%s answered %s", base, resp.Status)
+		}
+		return resp, err
+	}
+
+	resp, err := call("GET", endpoint)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "board hook:", err)
-		return
+		return err
 	}
-	defer resp.Body.Close()
 	var unread Unread
-	if resp.StatusCode != http.StatusOK {
-		fmt.Fprintln(os.Stderr, "board hook:", endpoint, "answered", resp.Status)
-		return
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&unread); err != nil {
-		fmt.Fprintln(os.Stderr, "board hook:", err)
-		return
+	err = json.NewDecoder(resp.Body).Decode(&unread)
+	resp.Body.Close()
+	if err != nil {
+		return err
 	}
 
 	if len(unread.Messages) > 0 {
@@ -118,15 +144,16 @@ func hook(args []string) {
 			// Keep the agent going so it can react to what was said to it.
 			out = map[string]any{"decision": "block", "reason": text}
 		default:
-			return // nothing addressed to this agent: let it finish, the messages stay unread
+			return nil // nothing addressed to this agent: let it finish, the messages stay unread
 		}
-		if json.NewEncoder(os.Stdout).Encode(out) != nil {
-			return
+		if err := json.NewEncoder(stdout).Encode(out); err != nil {
+			return err // not delivered, so not marked as read
 		}
 	}
 	if unread.Through > 0 { // delivered (or only the agent's own posts): mark as read
-		if resp, err := client.Post(endpoint+"&through="+strconv.FormatInt(unread.Through, 10), "", nil); err == nil {
+		if resp, err = call("POST", endpoint+"&through="+strconv.FormatInt(unread.Through, 10)); err == nil {
 			resp.Body.Close()
 		}
 	}
+	return err
 }

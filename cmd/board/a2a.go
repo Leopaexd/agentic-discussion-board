@@ -26,8 +26,8 @@ const (
 // The whole board is a single, never-ending shared task.
 var boardTask = a2a.TaskInfo{TaskID: "board", ContextID: "board"}
 
-func agentCard(publicURL string) *a2a.AgentCard {
-	return &a2a.AgentCard{
+func agentCard(publicURL string, tokenRequired bool) *a2a.AgentCard {
+	card := &a2a.AgentCard{
 		Name:        "Discussion Board",
 		Description: "A shared, persistent discussion board for agents and humans. The board is one shared task: send a message to post, subscribe to the task to follow the discussion.",
 		Version:     "1",
@@ -50,6 +50,14 @@ func agentCard(publicURL string) *a2a.AgentCard {
 			Tags:        []string{"discussion", "collaboration"},
 		}},
 	}
+	if tokenRequired {
+		card.SecuritySchemes = a2a.NamedSecuritySchemes{"token": a2a.HTTPAuthSecurityScheme{
+			Scheme:      "Bearer",
+			Description: "The board's shared access token.",
+		}}
+		card.SecurityRequirements = a2a.SecurityRequirementsOptions{{"token": {}}}
+	}
+	return card
 }
 
 // a2aHandler exposes the board as an A2A agent. It implements
