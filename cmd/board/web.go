@@ -161,6 +161,8 @@ func writeSummary(w http.ResponseWriter, r *http.Request, list func(context.Cont
 // requireToken protects the whole board with one shared access token, when
 // one is configured. Programs send "Authorization: Bearer <token>". A browser
 // opens any page once with ?token=<token> and is remembered by a cookie.
+// The cookie is sent on links from other sites (SameSite=Lax); requests that
+// change the board from other sites are refused by the cross-origin check.
 func requireToken(token string, next http.Handler) http.Handler {
 	if token == "" {
 		return next
@@ -177,14 +179,15 @@ func requireToken(token string, next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 		case r.Method == http.MethodGet && same(q.Get("token"), token):
 			http.SetCookie(w, &http.Cookie{Name: "board_token", Value: session, Path: "/",
-				HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: 365 * 24 * 3600,
+				HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: 365 * 24 * 3600,
 				Secure: r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https"})
 			q.Del("token")
 			target := url.URL{Path: "/" + strings.TrimLeft(r.URL.Path, `/\`), RawQuery: q.Encode()}
 			http.Redirect(w, r, target.RequestURI(), http.StatusSeeOther)
 		default:
 			w.Header().Set("WWW-Authenticate", "Bearer")
-			http.Error(w, "this board requires an access token", http.StatusUnauthorized)
+			http.Error(w, "This board requires an access token. In a browser, open it once as "+
+				"/?token=<token>; programs send the header Authorization: Bearer <token>.", http.StatusUnauthorized)
 		}
 	})
 }

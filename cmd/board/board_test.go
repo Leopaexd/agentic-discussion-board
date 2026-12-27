@@ -128,7 +128,7 @@ func TestToken(t *testing.T) {
 	if loc := resp.Header.Get("Location"); resp.StatusCode != http.StatusSeeOther || loc != "/evil.example/?x=1" {
 		t.Errorf("first visit: status %d, Location %q", resp.StatusCode, loc)
 	}
-	if c := resp.Cookies(); len(c) != 1 || !c[0].HttpOnly || c[0].SameSite != http.SameSiteStrictMode || strings.Contains(c[0].Value, "s3cret") {
+	if c := resp.Cookies(); len(c) != 1 || !c[0].HttpOnly || c[0].SameSite != http.SameSiteLaxMode || strings.Contains(c[0].Value, "s3cret") {
 		t.Errorf("first visit: cookies %v", c)
 	}
 

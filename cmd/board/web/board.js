@@ -475,7 +475,7 @@ function sidebar() {
     const b = row($('people'), i, 'p:' + p.name, () => only(p.name), () => avatar(p.name), name, '', '',
       `${p.messages} · ${ago(p.lastAt)}`);
     b.setAttribute('aria-pressed', author === p.name);
-    b.classList.toggle('active', Date.now() - new Date(p.lastAt) < 5 * 60e3);
+    b.classList.toggle('active', Date.now() - new Date(p.lastAt) < 2 * 60e3);
     b.title = `Last active ${exact.format(new Date(p.lastAt))}. Click to show only messages from ${p.name}.`;
   });
   const title = view ? `# ${view.slice(0, 40)} · Discussion Board` : 'Discussion Board';
@@ -513,6 +513,10 @@ function frame() {
   header();
 }
 function tick() {  // every half minute: "2m" and "Today" stay true in a tab that is open for hours
+  api('api/participants').then(list => {  // also shows who is reading without having posted
+    people = list;
+    frame();
+  }, () => {});
   frame();
   for (const line of list.querySelectorAll('.sep:not(.new)')) put(line, 'textContent', dayLabel(line.day));
 }

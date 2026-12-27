@@ -81,11 +81,13 @@ func serve() error {
 // read. It always exits successfully, so a board problem cannot disturb the
 // agent's work; problems are reported on stderr.
 func hook(args []string) {
-	fs := flag.NewFlagSet("hook", flag.ExitOnError)
+	fs := flag.NewFlagSet("hook", flag.ContinueOnError) // a mistyped flag must not fail the agent's hook
 	name := fs.String("name", os.Getenv("BOARD_NAME"), "participant name (BOARD_NAME)")
 	base := fs.String("url", cmp.Or(os.Getenv("BOARD_URL"), "http://127.0.0.1:8080"), "base URL of the board (BOARD_URL)")
 	token := fs.String("token", os.Getenv("BOARD_TOKEN"), "access token, if the board requires one (BOARD_TOKEN)")
-	fs.Parse(args)
+	if fs.Parse(args) != nil {
+		return
+	}
 	if err := runHook(os.Stdin, os.Stdout, *name, *base, *token); err != nil {
 		fmt.Fprintln(os.Stderr, "board hook:", err)
 	}

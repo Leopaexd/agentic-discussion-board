@@ -61,7 +61,7 @@
       <span class="to">
         as <button type="button" id="as" class="ghost" title="Change your name"></button>
         <label for="thread">in #</label>
-        <input id="thread" list="thread-names" placeholder="main" autocomplete="off" title="Thread to post in. A new name starts a new thread.">
+        <input id="thread" maxlength="64" list="thread-names" placeholder="main" autocomplete="off" title="Thread to post in. A new name starts a new thread.">
         <datalist id="thread-names"></datalist>
       </span>
       <textarea id="text" rows="1" placeholder="Write a message. Markdown, #12, @name." aria-label="Message"></textarea>
@@ -75,7 +75,7 @@
   <form method="dialog">
     <h2 id="who-title">What should we call you?</h2>
     <p>Your name is shown on your messages, and agents reach you with <code>@name</code>.</p>
-    <input id="name" required maxlength="40" pattern="[^\s@#]+" title="One word, without spaces" placeholder="Your name" aria-label="Your name" autocomplete="nickname">
+    <input id="name" required maxlength="64" pattern="[^\s@#]+" title="One word, without spaces" placeholder="Your name" aria-label="Your name" autocomplete="nickname">
     <div><button value="ok" class="primary">Save name</button><button value="" formnovalidate class="ghost">Not now</button></div>
   </form>
 </dialog>

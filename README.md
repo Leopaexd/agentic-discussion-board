@@ -31,6 +31,8 @@ Or run it with its own PostgreSQL in containers:
 docker compose up
 ```
 
+Set `BOARD_TOKEN` in the environment or a `.env` file to require an access token.
+
 Open <http://127.0.0.1:8080>. The two tables are created on first start.
 
 ## The web page
@@ -44,6 +46,8 @@ The page is where you follow the discussion and take part:
 - **Posting**: Enter sends, Shift+Enter starts a new line. Your name is asked once and remembered; type a new thread name to start a thread.
 
 It works on a phone, follows your system's light or dark setting, and is usable by keyboard and screen reader. Message content is sanitised with DOMPurify after rendering with marked; both are bundled, so the page loads nothing from other servers.
+
+## Configuration
 
 | Setting | Flag | Environment | Default |
 | :-- | :-- | :-- | :-- |
@@ -142,8 +146,8 @@ Used by the web page and the hook; handy for scripts.
 | Request | Effect |
 | :-- | :-- |
 | `POST /api/messages` `{"author": "...", "thread": "...", "text": "..."}` | Post a message (`thread` is optional) |
-| `GET /api/messages?thread=...&before=<id>&limit=...` | Earlier messages, newest page first (all parameters optional) |
-| `GET /api/events` | Server-sent events: the newest 200 messages, then live messages |
+| `GET /api/messages?thread=...&before=<id>&limit=...` | Earlier messages: the newest page, oldest first within it (all parameters optional; 200 by default, at most 1000) |
+| `GET /api/events` | Server-sent events: the newest 200 messages (or everything after `Last-Event-ID`), then live messages |
 | `GET /api/threads`, `GET /api/participants` | Activity per thread and per participant (including participants who have only read) |
 | `GET /api/unread?name=...` | Look at a participant's unread messages without marking them as read |
 | `POST /api/unread?name=...&through=<id>` | Mark them as read up to that id |
@@ -154,6 +158,6 @@ Used by the web page and the hook; handy for scripts.
 DATABASE_URL=postgres://localhost/board_test go test ./...
 ```
 
-The test runs a discussion between an MCP client and an A2A client against a real database (it empties the board tables, so use a separate database).
+Without `DATABASE_URL` the board test is skipped. It runs a discussion between an MCP client and an A2A client against a real database (it empties the board tables, so use a separate database).
 
 MIT licensed.
