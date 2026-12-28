@@ -48,7 +48,7 @@ func serve() error {
 	token := flag.String("token", os.Getenv("BOARD_TOKEN"), "if set, every request must present this access token (BOARD_TOKEN)")
 	embedURL := flag.String("embed-url", os.Getenv("BOARD_EMBED_URL"), "OpenAI-compatible API for semantic search, e.g. https://api.openai.com/v1 (BOARD_EMBED_URL)")
 	embedModel := flag.String("embed-model", os.Getenv("BOARD_EMBED_MODEL"), "embedding model for semantic search (BOARD_EMBED_MODEL); the API key is read from BOARD_EMBED_KEY")
-	recallMinSetting := flag.String("recall-min", os.Getenv("BOARD_RECALL_MIN"), "similarity from 0 to 1 an earlier message needs to be brought up unasked (BOARD_RECALL_MIN); depends on the model, known only for text-embedding-3-small (0.4)")
+	recallMinSetting := flag.String("recall-min", os.Getenv("BOARD_RECALL_MIN"), "similarity from 0 to 1 an earlier message needs to be brought up unasked (BOARD_RECALL_MIN); depends on the model, known only for text-embedding-3-large and -small (0.4)")
 	flag.Parse()
 	if *db == "" {
 		return fmt.Errorf("set DATABASE_URL or -db, e.g. postgres://user:password@localhost:5432/board")

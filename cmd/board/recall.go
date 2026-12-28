@@ -28,9 +28,10 @@ const (
 )
 
 // recallMin holds the cosine similarity a message needs, for the models it has
-// been measured with. With text-embedding-3-small, unrelated prompts reach
-// 0.34 and related ones start at 0.42. Models differ too much to guess.
-var recallMin = map[string]float64{"text-embedding-3-small": 0.4}
+// been measured with, on 14 related and 16 unrelated prompts against a real
+// board. At 0.4, text-embedding-3-large lets 11 and 0 of them through, and
+// text-embedding-3-small 11 and 1. Models differ too much to guess for others.
+var recallMin = map[string]float64{"text-embedding-3-large": 0.4, "text-embedding-3-small": 0.4}
 
 type recallRequest struct {
 	Text  string   `json:"text"`
