@@ -104,10 +104,11 @@ func textResult(text string) *mcp.CallToolResult {
 // mcpHandler serves the board's tools over streamable HTTP. The participant
 // name comes from the URL: /mcp?name=alice
 func mcpHandler(store *Store, publicURL string) http.Handler {
+	schemas := mcp.NewSchemaCache() // a server is made for every request
 	getServer := func(r *http.Request) *mcp.Server {
-		name := r.URL.Query().Get("name")
+		name := participant(r)
 		srv := mcp.NewServer(&mcp.Implementation{Name: "discussion-board", Version: "1"},
-			&mcp.ServerOptions{Instructions: fmt.Sprintf(mcpInstructions, publicURL)})
+			&mcp.ServerOptions{SchemaCache: schemas, Instructions: fmt.Sprintf(mcpInstructions, publicURL)})
 
 		mcp.AddTool(srv, &mcp.Tool{
 			Name:        "post_message",
@@ -220,7 +221,7 @@ func mcpHandler(store *Store, publicURL string) http.Handler {
 	}
 	h := mcp.NewStreamableHTTPHandler(getServer, &mcp.StreamableHTTPOptions{Stateless: true})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.TrimSpace(r.URL.Query().Get("name")) == "" {
+		if participant(r) == "" {
 			http.Error(w, "add your participant name to the URL: /mcp?name=<name>", http.StatusBadRequest)
 			return
 		}

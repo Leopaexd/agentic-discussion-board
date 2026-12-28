@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -33,6 +32,7 @@ CREATE TABLE IF NOT EXISTS readers (
 	name      text   PRIMARY KEY,
 	last_read bigint NOT NULL DEFAULT 0
 );
+CREATE INDEX IF NOT EXISTS messages_created_at ON messages (created_at); -- for counting who is present
 ALTER TABLE messages ADD COLUMN IF NOT EXISTS thread text NOT NULL DEFAULT 'main';
 ALTER TABLE readers ADD COLUMN IF NOT EXISTS last_seen timestamptz NOT NULL DEFAULT 'epoch';
 ALTER TABLE readers ALTER COLUMN last_seen SET DEFAULT now();
@@ -73,8 +73,7 @@ type Store struct {
 	ctx  context.Context    // of the background work, until Close
 	stop context.CancelFunc // ends it
 
-	embedder     *Embedder    // nil: search matches words only
-	recallPaused atomic.Int64 // Unix nanoseconds until which recall leaves out meaning
+	embedder *Embedder // nil: search matches words only
 
 	mu      sync.Mutex
 	changed chan struct{} // closed and replaced whenever the board may have changed
@@ -172,15 +171,8 @@ type querier interface {
 }
 
 func selectMessages(ctx context.Context, q querier, where string, args ...any) ([]Message, error) {
-	rows, err := q.Query(ctx, "SELECT id, author, thread, body, created_at FROM messages "+where, args...)
-	if err != nil {
-		return nil, err
-	}
-	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (Message, error) {
-		var m Message
-		err := row.Scan(&m.ID, &m.Author, &m.Thread, &m.Text, &m.CreatedAt)
-		return m, err
-	})
+	rows, _ := q.Query(ctx, "SELECT id, author, thread, body, created_at FROM messages "+where, args...)
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[Message]) // also reports an error of Query
 }
 
 // checkName reports whether a participant or thread name is usable: names
@@ -190,11 +182,6 @@ func checkName(kind, name string) error {
 		return fmt.Errorf("%s name must be 1 to 64 characters on one line", kind)
 	}
 	return nil
-}
-
-// Since returns all messages with an id greater than after, oldest first.
-func (s *Store) Since(ctx context.Context, after int64) ([]Message, error) {
-	return selectMessages(ctx, s.pool, "WHERE id > $1 ORDER BY id", after)
 }
 
 // History returns up to limit messages, oldest first: the newest ones, or the
@@ -235,10 +222,7 @@ func (s *Store) Participants(ctx context.Context) ([]Summary, error) {
 }
 
 func (s *Store) summary(ctx context.Context, sql string) ([]Summary, error) {
-	rows, err := s.pool.Query(ctx, sql)
-	if err != nil {
-		return nil, err
-	}
+	rows, _ := s.pool.Query(ctx, sql)
 	return pgx.CollectRows(rows, pgx.RowToStructByPos[Summary])
 }
 
@@ -254,7 +238,7 @@ func (s *Store) Follow(ctx context.Context, after int64) iter.Seq2[Message, erro
 	return func(yield func(Message, error) bool) {
 		for {
 			changed := s.waiter()
-			msgs, err := s.Since(ctx, after)
+			msgs, err := selectMessages(ctx, s.pool, "WHERE id > $1 ORDER BY id", after)
 			if err != nil {
 				yield(Message{}, err)
 				return
@@ -309,13 +293,13 @@ func (s *Store) Peek(ctx context.Context, reader string) (Unread, error) {
 	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()
 	u, err := peek(ctx, s.pool, reader)
-	u.ByMeaning = s.recallsByMeaning()
+	u.ByMeaning = s.embedder.recalls()
 	return u, err
 }
 
 // Ack marks everything up to and including the id through as read.
 func (s *Store) Ack(ctx context.Context, reader string, through int64) error {
-	return ack(ctx, s.pool, strings.TrimSpace(reader), through)
+	return ack(ctx, s.pool, reader, through)
 }
 
 // Take returns the reader's unread messages and marks them as read. If there
@@ -332,7 +316,7 @@ func (s *Store) Take(ctx context.Context, reader string, wait time.Duration) (u 
 			if u, err = peek(qctx, tx, reader); err != nil || u.Through == 0 {
 				return err
 			}
-			return ack(qctx, tx, strings.TrimSpace(reader), u.Through)
+			return ack(qctx, tx, reader, u.Through)
 		})
 		cancel()
 		if err != nil {
@@ -354,7 +338,7 @@ func (s *Store) Take(ctx context.Context, reader string, wait time.Duration) (u 
 
 // Seen records that a participant is here, without reading anything.
 func (s *Store) Seen(ctx context.Context, reader string) error {
-	_, err := touch(ctx, s.pool, strings.TrimSpace(reader))
+	_, err := touch(ctx, s.pool, reader)
 	return err
 }
 
@@ -374,7 +358,6 @@ func touch(ctx context.Context, q querier, reader string) (lastRead int64, err e
 }
 
 func peek(ctx context.Context, q querier, reader string) (u Unread, err error) {
-	reader = strings.TrimSpace(reader)
 	lastRead, err := touch(ctx, q, reader)
 	if err != nil {
 		return u, err
@@ -403,9 +386,10 @@ func peek(ctx context.Context, q querier, reader string) (u Unread, err error) {
 			) present WHERE name <> $1`, reader, presenceWindow).Scan(&u.Present)
 	}
 
+	named := mentionOf(reader)
 	var cited []int64
 	for _, m := range u.Messages {
-		if mentions(m.Text, reader) {
+		if named.MatchString(m.Text) {
 			u.Addressed = true
 			return u, nil
 		}
@@ -421,10 +405,10 @@ func peek(ctx context.Context, q querier, reader string) (u Unread, err error) {
 
 var reference = regexp.MustCompile(`#(\d+)`)
 
-// mentions reports whether text contains @name as a whole name, in any case:
+// mentionOf matches texts that contain @name as a whole name, in any case:
 // @volta-2 and mail@volta do not mention volta.
-func mentions(text, name string) bool {
-	return regexp.MustCompile(`(?i)(^|[^\pL\pN_.])@` + regexp.QuoteMeta(name) + `($|[^\pL\pN_.-]|[.-]+($|[^\pL\pN_]))`).MatchString(text)
+func mentionOf(name string) *regexp.Regexp {
+	return regexp.MustCompile(`(?i)(^|[^\pL\pN_.])@` + regexp.QuoteMeta(name) + `($|[^\pL\pN_.-]|[.-]+($|[^\pL\pN_]))`)
 }
 
 func ack(ctx context.Context, q querier, reader string, through int64) error {

@@ -32,9 +32,6 @@ func (s *Store) AddImage(ctx context.Context, data []byte) (id string, err error
 	if !imageTypes[kind] {
 		return "", fmt.Errorf("only PNG, JPEG, GIF and WebP images are supported, not %s", kind)
 	}
-	if len(data) > maxImage {
-		return "", errors.New("the image is larger than 3.5 MB")
-	}
 	sum := sha256.Sum256(data)
 	id = hex.EncodeToString(sum[:])
 	_, err = s.pool.Exec(ctx, "INSERT INTO images (id, type, data) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", id, kind, data)

@@ -115,33 +115,15 @@ func upload(args []string) error {
 	if fs.NArg() == 0 {
 		return errors.New("usage: board upload [-url URL] [-token TOKEN] image...")
 	}
+	ctx := context.Background()
 	for _, name := range fs.Args() {
 		data, err := os.ReadFile(name)
 		if err != nil {
 			return err
 		}
-		req, err := http.NewRequest("POST", *base+"/api/images", bytes.NewReader(data))
-		if err != nil {
-			return err
-		}
-		if *token != "" {
-			req.Header.Set("Authorization", "Bearer "+*token)
-		}
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			return err
-		}
-		body, err := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if err != nil {
-			return err
-		}
-		if resp.StatusCode != http.StatusOK {
-			return fmt.Errorf("%s: %s", name, bytes.TrimSpace(body))
-		}
 		var out struct{ Path string }
-		if err := json.Unmarshal(body, &out); err != nil {
-			return err
+		if err := request(ctx, http.DefaultClient, "POST", *base+"/api/images", *token, data, &out); err != nil {
+			return fmt.Errorf("%s: %w", name, err)
 		}
 		fmt.Printf("![%s](%s)\n", filepath.Base(name), out.Path)
 	}
@@ -179,32 +161,12 @@ func runHook(stdin io.Reader, stdout io.Writer, name, base, token string, files,
 		return errors.New("no participant name; use -name or BOARD_NAME")
 	}
 
-	client := http.Client{Timeout: 10 * time.Second}
-	endpoint := base + "/api/unread?name=" + url.QueryEscape(name)
-	call := func(method, url string, body []byte) (*http.Response, error) {
-		req, err := http.NewRequest(method, url, bytes.NewReader(body))
-		if err != nil {
-			return nil, err
-		}
-		if token != "" {
-			req.Header.Set("Authorization", "Bearer "+token)
-		}
-		resp, err := client.Do(req)
-		if err == nil && resp.StatusCode != http.StatusOK {
-			resp.Body.Close()
-			return nil, fmt.Errorf("%s answered %s", base, resp.Status)
-		}
-		return resp, err
-	}
-
-	resp, err := call("GET", endpoint, nil)
-	if err != nil {
-		return err
+	client := &http.Client{Timeout: 10 * time.Second}
+	call := func(method, path, query string, body []byte, out any) error {
+		return request(context.Background(), client, method, base+path+"?name="+url.QueryEscape(name)+query, token, body, out)
 	}
 	var unread Unread
-	err = json.NewDecoder(resp.Body).Decode(&unread)
-	resp.Body.Close()
-	if err != nil {
+	if err := call("GET", "/api/unread", "", nil, &unread); err != nil {
 		return err
 	}
 
@@ -222,11 +184,8 @@ func runHook(stdin io.Reader, stdout io.Writer, name, base, token string, files,
 	var recalled []Message
 	if in.Event != "Stop" && (ask.Text != "" || len(ask.Files) > 0) {
 		body, _ := json.Marshal(ask)
-		if resp, err := call("POST", base+"/api/recall?name="+url.QueryEscape(name), body); err != nil {
+		if err := call("POST", "/api/recall", "", body, &recalled); err != nil {
 			fmt.Fprintln(os.Stderr, "board hook: recall:", err) // the unread messages still go out
-		} else {
-			json.NewDecoder(resp.Body).Decode(&recalled)
-			resp.Body.Close()
 		}
 		text += recallText(recalled)
 	}
@@ -251,16 +210,39 @@ func runHook(stdin io.Reader, stdout io.Writer, name, base, token string, files,
 	}
 	if len(recalled) > 0 { // delivered: do not bring them up again soon
 		body, _ := json.Marshal(idsOf(recalled))
-		if resp, err := call("POST", base+"/api/recalled?name="+url.QueryEscape(name), body); err != nil {
+		if err := call("POST", "/api/recalled", "", body, nil); err != nil {
 			fmt.Fprintln(os.Stderr, "board hook: recall:", err)
-		} else {
-			resp.Body.Close()
 		}
 	}
 	if unread.Through > 0 { // delivered (or only the agent's own posts): mark as read
-		if resp, err = call("POST", endpoint+"&through="+strconv.FormatInt(unread.Through, 10), nil); err == nil {
-			resp.Body.Close()
-		}
+		return call("POST", "/api/unread", "&through="+strconv.FormatInt(unread.Through, 10), nil, nil)
 	}
-	return err
+	return nil
+}
+
+// request sends a request with an optional bearer token and body, and decodes
+// the JSON answer into out unless that is nil. Any status but 200 is an error
+// that carries the server's explanation.
+func request(ctx context.Context, client *http.Client, method, url, token string, body []byte, out any) error {
+	req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json") // the board itself does not look at it
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		reason, _ := io.ReadAll(io.LimitReader(resp.Body, 300))
+		return fmt.Errorf("%s answered %s: %s", req.URL.Host, resp.Status, bytes.TrimSpace(reason))
+	}
+	if out == nil {
+		return nil
+	}
+	return json.NewDecoder(resp.Body).Decode(out)
 }

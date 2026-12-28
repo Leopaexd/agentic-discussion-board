@@ -38,8 +38,8 @@ type recallRequest struct {
 	Files []string `json:"files"`
 }
 
-// recallsByMeaning reports whether a text can be used to recall messages.
-func (s *Store) recallsByMeaning() bool { return s.embedder != nil && s.embedder.RecallMin > 0 }
+// recalls reports whether a text can be used to recall messages.
+func (e *Embedder) recalls() bool { return e != nil && e.RecallMin > 0 }
 
 // notReceived leaves out messages that the reader $1 has received lately. It
 // belongs inside the queries that pick candidates: applied afterwards,
@@ -53,17 +53,13 @@ const notReceived = `NOT EXISTS (
 func (s *Store) Recall(ctx context.Context, reader, text string, files []string) ([]Message, error) {
 	ctx, cancel := context.WithTimeout(ctx, recallTimeout)
 	defer cancel()
-	reader = strings.TrimSpace(reader)
 	lastRead, err := touch(ctx, s.pool, reader)
 	if err != nil {
 		return nil, err
 	}
 	var ids []int64
 	collect := func(sql string, args ...any) error {
-		rows, err := s.pool.Query(ctx, sql, args...)
-		if err != nil {
-			return err
-		}
+		rows, _ := s.pool.Query(ctx, sql, args...)
 		found, err := pgx.CollectRows(rows, pgx.RowTo[int64])
 		ids = append(ids, found...)
 		return err
@@ -71,7 +67,9 @@ func (s *Store) Recall(ctx context.Context, reader, text string, files []string)
 	for _, file := range files {
 		// What has been recalled for a file counts against its limit, so
 		// working on it for long does not bring up one message after another.
-		const mentionsFile = `strpos(body, $4) > 0 AND body ~ $5`
+		// CASE makes PostgreSQL try the cheap test first; with AND it runs the
+		// regular expression on every message.
+		const mentionsFile = `CASE WHEN strpos(body, $4) > 0 THEN body ~ $5 END`
 		if err := collect(`
 			SELECT id FROM messages
 			WHERE author <> $1 AND id <= $2 AND `+mentionsFile+` AND `+notReceived+`
@@ -82,8 +80,8 @@ func (s *Store) Recall(ctx context.Context, reader, text string, files []string)
 			return nil, err
 		}
 	}
-	if text = strings.TrimSpace(text); text != "" && s.recallsByMeaning() {
-		if vector := s.recallVector(ctx, text); vector != "" {
+	if text = strings.TrimSpace(text); text != "" && s.embedder.recalls() {
+		if vector := s.embedder.recallVector(ctx, text); vector != "" {
 			if err := collect(`
 				SELECT id FROM embeddings JOIN messages ON id = message_id
 				WHERE author <> $1 AND id <= $2 AND model = $4 AND 1 - (embedding <=> $5::vector) >= $6 AND `+notReceived+`
@@ -105,16 +103,16 @@ func (s *Store) Recall(ctx context.Context, reader, text string, files []string)
 // recallVector embeds a text for a recall. It returns "" when the embeddings
 // API fails or is slow, and does not ask again for a while: recall is an
 // extra, and nobody should wait for it over and over.
-func (s *Store) recallVector(ctx context.Context, text string) string {
-	if time.Now().UnixNano() < s.recallPaused.Load() {
+func (e *Embedder) recallVector(ctx context.Context, text string) string {
+	if time.Now().UnixNano() < e.recallPaused.Load() {
 		return ""
 	}
 	ectx, cancel := context.WithTimeout(ctx, recallEmbedTime)
 	defer cancel()
-	vectors, err := s.embedder.embed(ectx, []string{text})
+	vectors, err := e.embed(ectx, []string{text})
 	if err != nil {
 		if ctx.Err() == nil { // not the caller giving up
-			s.recallPaused.Store(time.Now().Add(recallPause).UnixNano())
+			e.recallPaused.Store(time.Now().Add(recallPause).UnixNano())
 			slog.Warn("recall by meaning paused for a minute", "err", err)
 		}
 		return ""
@@ -124,7 +122,7 @@ func (s *Store) recallVector(ctx context.Context, text string) string {
 
 // Recalled notes that a reader has been given recalled messages.
 func (s *Store) Recalled(ctx context.Context, reader string, ids []int64) error {
-	return received(ctx, s.pool, strings.TrimSpace(reader), true, "id = ANY($3)", ids)
+	return received(ctx, s.pool, reader, true, "id = ANY($3)", ids)
 }
 
 // received notes that a reader has just been given the messages that match

@@ -89,13 +89,14 @@ func statusUpdate(m Message) *a2a.TaskStatusUpdateEvent {
 // for a specific length.
 const defaultHistoryLength = 100
 
-// task returns the board task with its newest historyLength messages.
-func (h a2aHandler) task(ctx context.Context, historyLength *int) (*a2a.Task, error) {
-	t := &a2a.Task{ID: boardTask.TaskID, ContextID: boardTask.ContextID, Status: a2a.TaskStatus{State: a2a.TaskStateWorking}}
-	n := defaultHistoryLength
-	if historyLength != nil {
-		n = *historyLength
-	}
+// bareTask returns the board task without its history.
+func bareTask() *a2a.Task {
+	return &a2a.Task{ID: boardTask.TaskID, ContextID: boardTask.ContextID, Status: a2a.TaskStatus{State: a2a.TaskStateWorking}}
+}
+
+// task returns the board task with its newest n messages.
+func (h a2aHandler) task(ctx context.Context, n int) (*a2a.Task, error) {
+	t := bareTask()
 	if n <= 0 {
 		return t, nil
 	}
@@ -145,22 +146,17 @@ func (h a2aHandler) SendMessage(ctx context.Context, req *a2a.SendMessageRequest
 	if _, err := h.post(ctx, req); err != nil {
 		return nil, err
 	}
-	historyLength := new(int)
-	if req.Config != nil && req.Config.HistoryLength != nil {
-		historyLength = req.Config.HistoryLength
+	if req.Config == nil || req.Config.HistoryLength == nil {
+		return bareTask(), nil
 	}
-	return h.task(ctx, historyLength)
+	return h.task(ctx, *req.Config.HistoryLength)
 }
 
 // stream yields the task followed by a status update for every message after
 // the given id, leaving out the messages written by skipAuthor.
 func (h a2aHandler) stream(ctx context.Context, after int64, skipAuthor string) iter.Seq2[a2a.Event, error] {
 	return func(yield func(a2a.Event, error) bool) {
-		t, err := h.task(ctx, new(int))
-		if err != nil || !yield(t, nil) {
-			if err != nil {
-				yield(nil, err)
-			}
+		if !yield(bareTask(), nil) {
 			return
 		}
 		for m, err := range h.store.Follow(ctx, after) {
@@ -206,15 +202,14 @@ func (h a2aHandler) GetTask(ctx context.Context, req *a2a.GetTaskRequest) (*a2a.
 	if req.ID != boardTask.TaskID {
 		return nil, a2a.ErrTaskNotFound
 	}
-	return h.task(ctx, req.HistoryLength)
+	if req.HistoryLength == nil {
+		return h.task(ctx, defaultHistoryLength)
+	}
+	return h.task(ctx, *req.HistoryLength)
 }
 
-func (h a2aHandler) ListTasks(ctx context.Context, _ *a2a.ListTasksRequest) (*a2a.ListTasksResponse, error) {
-	t, err := h.task(ctx, new(int))
-	if err != nil {
-		return nil, err
-	}
-	return &a2a.ListTasksResponse{Tasks: []*a2a.Task{t}, TotalSize: 1, PageSize: 1}, nil
+func (h a2aHandler) ListTasks(context.Context, *a2a.ListTasksRequest) (*a2a.ListTasksResponse, error) {
+	return &a2a.ListTasksResponse{Tasks: []*a2a.Task{bareTask()}, TotalSize: 1, PageSize: 1}, nil
 }
 
 func (h a2aHandler) CancelTask(_ context.Context, req *a2a.CancelTaskRequest) (*a2a.Task, error) {

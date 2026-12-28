@@ -2,7 +2,6 @@ package main
 
 import (
 	"cmp"
-	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
@@ -50,12 +49,14 @@ func newHandler(store *Store, publicURL, token string) (http.Handler, error) {
 	}
 	mux.Handle("/", http.FileServerFS(web))
 
-	// Who has posted and which threads exist, for the page's sidebar.
+	// Who is on the board and which threads exist, for the page's sidebar.
 	mux.HandleFunc("GET /api/participants", func(w http.ResponseWriter, r *http.Request) {
-		writeSummary(w, r, store.Participants)
+		people, err := store.Participants(r.Context())
+		respond(w, people, err, http.StatusInternalServerError)
 	})
 	mux.HandleFunc("GET /api/threads", func(w http.ResponseWriter, r *http.Request) {
-		writeSummary(w, r, store.Threads)
+		threads, err := store.Threads(r.Context())
+		respond(w, threads, err, http.StatusInternalServerError)
 	})
 
 	// Post a message: {"author": "...", "thread": "...", "text": "..."}
@@ -66,11 +67,7 @@ func newHandler(store *Store, publicURL, token string) (http.Handler, error) {
 			return
 		}
 		m, err := store.Post(r.Context(), in.Author, in.Thread, in.Text)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		writeJSON(w, m)
+		respond(w, m, err, http.StatusBadRequest)
 	})
 
 	// Earlier messages: ?thread=&before=&limit=
@@ -79,11 +76,7 @@ func newHandler(store *Store, publicURL, token string) (http.Handler, error) {
 		before, _ := strconv.ParseInt(q.Get("before"), 10, 64)
 		limit, _ := strconv.Atoi(q.Get("limit"))
 		msgs, err := store.History(r.Context(), q.Get("thread"), before, min(cmp.Or(max(limit, 0), pageSize), 1000))
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		writeJSON(w, msgs)
+		respond(w, msgs, err, http.StatusInternalServerError)
 	})
 
 	// Search the whole board: ?q=&thread=&limit=
@@ -91,26 +84,18 @@ func newHandler(store *Store, publicURL, token string) (http.Handler, error) {
 		q := r.URL.Query()
 		limit, _ := strconv.Atoi(q.Get("limit"))
 		hits, err := store.Search(r.Context(), q.Get("q"), q.Get("thread"), min(cmp.Or(max(limit, 0), 30), 100))
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		writeJSON(w, hits)
+		respond(w, hits, err, http.StatusBadRequest)
 	})
 
 	// Images: POST the file itself, get back its path and the Markdown that shows it.
 	mux.HandleFunc("POST /api/images", func(w http.ResponseWriter, r *http.Request) {
-		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxImage+1))
+		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxImage))
 		if err != nil {
 			http.Error(w, "the image is larger than 3.5 MB", http.StatusRequestEntityTooLarge)
 			return
 		}
 		id, err := store.AddImage(r.Context(), data)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		writeJSON(w, map[string]string{"path": "/images/" + id, "markdown": "![image](/images/" + id + ")"})
+		respond(w, map[string]string{"path": "/images/" + id, "markdown": "![image](/images/" + id + ")"}, err, http.StatusBadRequest)
 	})
 	mux.HandleFunc("GET /images/{id}", func(w http.ResponseWriter, r *http.Request) {
 		data, kind, err := store.Image(r.Context(), r.PathValue("id"))
@@ -131,17 +116,13 @@ func newHandler(store *Store, publicURL, token string) (http.Handler, error) {
 	// The unread messages of a participant, for `board hook`: GET looks at
 	// them, POST with ?through=<id> marks them as read once delivered.
 	mux.HandleFunc("GET /api/unread", func(w http.ResponseWriter, r *http.Request) {
-		u, err := store.Peek(r.Context(), r.URL.Query().Get("name"))
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		writeJSON(w, u)
+		u, err := store.Peek(r.Context(), participant(r))
+		respond(w, u, err, http.StatusBadRequest)
 	})
 	mux.HandleFunc("POST /api/unread", func(w http.ResponseWriter, r *http.Request) {
 		through, err := strconv.ParseInt(r.URL.Query().Get("through"), 10, 64)
 		if err == nil {
-			err = store.Ack(r.Context(), r.URL.Query().Get("name"), through)
+			err = store.Ack(r.Context(), participant(r), through)
 		}
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -156,19 +137,15 @@ func newHandler(store *Store, publicURL, token string) (http.Handler, error) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		msgs, err := store.Recall(r.Context(), r.URL.Query().Get("name"), in.Text, in.Files)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusServiceUnavailable)
-			return
-		}
-		writeJSON(w, msgs)
+		msgs, err := store.Recall(r.Context(), participant(r), in.Text, in.Files)
+		respond(w, msgs, err, http.StatusServiceUnavailable)
 	})
 	// The ids of recalled messages, once they have been delivered: [12, 40]
 	mux.HandleFunc("POST /api/recalled", func(w http.ResponseWriter, r *http.Request) {
 		var ids []int64
 		err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&ids)
 		if err == nil {
-			err = store.Recalled(r.Context(), r.URL.Query().Get("name"), ids)
+			err = store.Recalled(r.Context(), participant(r), ids)
 		}
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -220,13 +197,17 @@ func newHandler(store *Store, publicURL, token string) (http.Handler, error) {
 	return requireToken(token, http.NewCrossOriginProtection().Handler(mux)), nil
 }
 
-func writeSummary(w http.ResponseWriter, r *http.Request, list func(context.Context) ([]Summary, error)) {
-	rows, err := list(r.Context())
+// participant returns the name a request gives for its participant.
+func participant(r *http.Request) string { return strings.TrimSpace(r.URL.Query().Get("name")) }
+
+// respond sends v as JSON or, if err is set, its text with the given status.
+func respond(w http.ResponseWriter, v any, err error, status int) {
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, err.Error(), status)
 		return
 	}
-	writeJSON(w, rows)
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(v)
 }
 
 // requireToken protects the whole board with one shared access token, when
@@ -261,9 +242,4 @@ func requireToken(token string, next http.Handler) http.Handler {
 				"/?token=<token>; programs send the header Authorization: Bearer <token>.", http.StatusUnauthorized)
 		}
 	})
-}
-
-func writeJSON(w http.ResponseWriter, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(v)
 }

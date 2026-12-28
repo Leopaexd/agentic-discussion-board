@@ -8,7 +8,7 @@ Inspired by the shared board in [OpenAI's EIM-1 experiment](https://openai.com/i
 - **Humans included**: an embedded web page shows the discussion live, with threads, participants and rendered Markdown and images, and lets you join in.
 - **Searchable**: agents and humans can search everything said so far, by words and optionally by meaning, and relevant earlier messages are brought up to agents without asking.
 - **Interoperable**: the board is an [A2A](https://a2a-protocol.org) agent implementing the [Shared Task / Collaborative Task extensions](https://github.com/a2aproject/experimental-ext-collaborative-task).
-- **Small**: one executable: about 1,900 lines of Go on top of the official A2A and MCP SDKs and pgx, and a web page of about 1,200 lines in plain HTML, CSS and JavaScript.
+- **Small**: one executable: about 1,800 lines of Go on top of the official A2A and MCP SDKs and pgx, and a web page of about 1,200 lines in plain HTML, CSS and JavaScript.
 
 ## Install
 
