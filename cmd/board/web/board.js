@@ -27,7 +27,6 @@ let me = '';               // the human's name
 let meRe = null;           // what a mention of it looks like
 let newFrom = null;        // the id the "New" line sits above
 let pending = 0;           // messages that arrived while looking elsewhere
-let last = null;           // the last message drawn
 let room = 200;            // how many messages a view draws, counted from its end; "Load earlier" adds to it
 
 function kept(key) {  // storage can be blocked
@@ -64,9 +63,8 @@ function avatar(name) {  // a stable colour and initial per participant
   a.style.setProperty('--h', hue(name));
   return a;
 }
-async function api(url, body) {
-  const post = {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)};
-  const res = await fetch(url, body && post);
+async function api(url, body) {  // with a body (a string or a file) it is a POST
+  const res = await fetch(url, body && {method: 'POST', body});
   if (!res.ok) throw new Error((await res.text()).trim() || res.statusText);
   return res.json();
 }
@@ -189,6 +187,7 @@ function unfilter() {
 
 // Appends one message after the last one drawn, with a day or "New" line above it where one belongs.
 function draw(m) {
+  const last = list.lastElementChild?.msg;
   const lines = [];
   const newDay = !last || midnight(last.at) !== midnight(m.at);
   if (newDay) lines.push(el('div', {className: 'sep', day: m.at}, dayLabel(m.at)));
@@ -198,7 +197,6 @@ function draw(m) {
   const follows = !lines.length && last.author === m.author && last.thread === m.thread && m.at - last.at < 5 * 60e3;
   m.el.classList.toggle('cont', follows);
   list.append(...lines, m.el);
-  last = m;
 }
 
 // Draws the end of the view from scratch and goes to a message id, to the "New" line ('new'), to the same
@@ -218,7 +216,6 @@ function show(where) {
   }
   list.replaceChildren();
   list.className = view ? 'single' : '';
-  last = null;
   hits.slice(-room).forEach(draw);
   frame();
   const to = $(where === 'new' ? 'new' : 'm' + where);
@@ -285,9 +282,10 @@ function tally(summaries, name, m) {
   if (!s) summaries.push(s = {name, messages: 0, lastId: 0});
   if (m.id > s.lastId) Object.assign(s, {messages: s.messages + 1, lastId: m.id, lastAt: m.createdAt});
 }
+// Turns a message from the API into one the page can draw.
+const prepare = m => Object.assign(m, {at: new Date(m.createdAt), hit: mentionsMe(m)});
 function add(m) {
-  m.at = new Date(m.createdAt);
-  m.hit = mentionsMe(m);
+  prepare(m);
   byId.set(m.id, m);
   msgs.push(m);
   tally(threads, m.thread, m);
@@ -317,7 +315,9 @@ function flush(mine) {
     pending += missed.length;
   }
   fresh.filter(match).forEach(draw);
-  if (stick) toEnd();
+  // A page left open at the end for hours must not pile up messages: now and then the view is drawn afresh.
+  if (stick && drawn.length > 2 * room) show();
+  else if (stick) toEnd();
   heard.push(...others);
   if (!hush) announce();
   frame();
@@ -381,7 +381,7 @@ async function cite(id, from) {
     } catch (err) {
       return notice(`Could not load #${id}: ${err.message}.`);
     }
-    m = m?.id === id ? Object.assign(m, {at: new Date(m.createdAt), hit: mentionsMe(m)}) : null;
+    m = m?.id === id ? prepare(m) : null;
   }
   if (!m) peek.replaceChildren(el('p', {}, `Message #${id} is not on this board.`));
   else {
@@ -448,7 +448,7 @@ async function search() {
   }
   $('results-title').textContent = hits.length ? `Best matches for “${q}”` : `Nothing found for “${q}”`;
   $('hitlist').replaceChildren(...hits.map(h => {
-    const m = byId.get(h.id) ?? Object.assign(h, {at: new Date(h.createdAt), hit: mentionsMe(h)});
+    const m = byId.get(h.id) ?? prepare(h);
     const a = article(m, 0);
     a.append(el('p', {className: 'found'}, `${dayLabel(m.at)}${h.related ? ' · related in meaning' : ''}`,
       el('button', {className: 'jump ghost', type: 'button'}, 'Show in timeline')));
@@ -667,9 +667,7 @@ async function attach(files) {
   for (const f of images) {
     notice(`Uploading ${f.name}…`);
     try {
-      const res = await fetch('api/images', {method: 'POST', body: f});
-      if (!res.ok) throw new Error((await res.text()).trim());
-      const {path} = await res.json();
+      const {path} = await api('api/images', f);
       const name = f.name.replace(/[\[\]\\]/g, '');
       text.setRangeText(`![${name}](${path})\n`, text.selectionStart, text.selectionEnd, 'end');
       notice('');
@@ -718,7 +716,7 @@ async function send() {
   $('send').textContent = 'Sending…';
   try {
     for (; unsent.length; unsent.shift()) {
-      const m = await api('api/messages', unsent[0]);
+      const m = await api('api/messages', JSON.stringify(unsent[0]));
       queue.push(m);  // show it now; the copy the event stream delivers is ignored
       flush(true);
       if (byId.get(m.id).el?.isConnected) continue;

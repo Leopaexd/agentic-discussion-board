@@ -213,12 +213,13 @@ h1, #sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #peek > p { display: flex; gap: 8px; color: var(--dim); }
 #peek .msg + p { padding-left: 48px; }
 
-/* Results of searching the whole board */
-#results { width: min(52rem, 100vw - 16px); max-height: min(48rem, 100dvh - 32px); padding: 0; flex-direction: column;
-  border: 1px solid var(--line); border-radius: 12px; background: var(--raised); color: var(--text);
+dialog { border: 1px solid var(--line); border-radius: 12px; background: var(--raised); color: var(--text);
   box-shadow: 0 16px 48px rgb(0 0 0 / .3); }
+dialog::backdrop { background: rgb(0 0 0 / .4); }
+
+/* Results of searching the whole board */
+#results { width: min(52rem, 100vw - 16px); max-height: min(48rem, 100dvh - 32px); padding: 0; flex-direction: column; }
 #results[open] { display: flex; }
-#results::backdrop { background: rgb(0 0 0 / .4); }
 #results > header { display: flex; justify-content: space-between; align-items: center; gap: 8px;
   padding: 10px 12px 10px 24px; border-bottom: 1px solid var(--line); }
 #results h2 { min-width: 0; overflow-wrap: anywhere; font-size: 15px; font-weight: 650; }
@@ -255,10 +256,7 @@ h1, #sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #thread:hover, #thread:focus { background: var(--side); }
 kbd { font: 11px/1.4 var(--mono); padding: 1px 5px; border: 1px solid var(--line); border-radius: 4px; }
 .hint { font-size: 12px; }
-#who { width: min(24rem, calc(100vw - 32px)); padding: 20px; border: 1px solid var(--line);
-  border-radius: 12px; background: var(--raised); color: var(--text);
-  box-shadow: 0 16px 48px rgb(0 0 0 / .3); }
-#who::backdrop { background: rgb(0 0 0 / .4); }
+#who { width: min(24rem, calc(100vw - 32px)); padding: 20px; }
 #who h2 { font-size: 16px; }
 #who p { margin: 4px 0 12px; color: var(--dim); }
 #who input { width: 100%; height: 36px; padding: 0 10px; border: 1px solid var(--edge); border-radius: 6px;
@@ -297,5 +295,4 @@ kbd { font: 11px/1.4 var(--mono); padding: 1px 5px; border: 1px solid var(--line
   .thread, .num { margin-block: -8px; border-block: 8px solid transparent; background-clip: padding-box; }
   #text, #thread, #as, .search input { font-size: 16px; }  /* smaller text makes iOS zoom in on focus */
 }
-@media (prefers-reduced-motion: reduce) { * { transition: none !important;
-  scroll-behavior: auto !important; } }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
