@@ -29,11 +29,15 @@ let newFrom = null;        // the id the "New" line sits above
 let pending = 0;           // messages that arrived while looking elsewhere
 let room = 200;            // how many messages a view draws, counted from its end; "Load earlier" adds to it
 
+// Standalone and the original Portal mount keep their existing browser state.
+const boardMount = location.pathname.replace(/\/index\.html$/, '').replace(/\/+$/, '');
+const storageKey = key => !boardMount || boardMount === '/discussion-board' ? key : `${boardMount}:${key}`;
+
 function kept(key) {  // storage can be blocked
-  try { return localStorage.getItem(key); } catch { return null; }
+  try { return localStorage.getItem(storageKey(key)); } catch { return null; }
 }
 function keep(key, value) {
-  try { localStorage.setItem(key, value); } catch {}
+  try { localStorage.setItem(storageKey(key), value); } catch {}
 }
 let stored = null;         // what an earlier visit left: thread -> last id read
 try { stored = JSON.parse(kept('board-seen')); } catch {}  // unreadable: this counts as a first visit
